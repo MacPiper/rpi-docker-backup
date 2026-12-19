@@ -62,6 +62,24 @@ jobs:
           [ "$(docker inspect -f '{{.State.Running}}' app.with.dots)" == "true" ]
           docker rm -f app.with.dots
 
+      - name: Test waiting for a locked repository
+        run: |
+          # another restic process holds a lock for 20 s (backup reading from a slow stdin)
+          docker run -d --name lock-holder \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            "$IMAGE" sh -c 'sleep 20 | restic backup --stdin --stdin-filename lock-test'
+          sleep 3
+          docker run --rm \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once | tee locked.log
+          docker rm -f lock-holder
+          grep -F "[INFO] Repository locked, waiting" locked.log
+          grep -E "^snapshot [0-9a-f]+ saved" locked.log
+
       - name: Test volume backup
         run: |
           # a plain volume and a volume created by a compose project "ciproj" (named "ciproj_data")
@@ -200,6 +218,6 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          docker rm -f app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb mariadb sftp-test-server || true
+          docker rm -f lock-holder app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb mariadb sftp-test-server || true
           docker network rm "$NET" || true
           docker volume rm ci-plain-vol ciproj_data || true

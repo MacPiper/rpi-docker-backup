@@ -33,7 +33,7 @@ function check_repository {
 
 	# If it is locked, wait and check again
 	sleep_time=10
-	while grep -q "repository is already locked by" restic_check.log ; do
+	while grep -q "repository is already locked" restic_check.log ; do
 		echo "[INFO] Repository locked, waiting ... and trying to unlock before trying to check again"
 		sleep $(($sleep_time + $RANDOM % 60))
 		sleep_time=$(($sleep_time * 2))
@@ -60,7 +60,7 @@ function backup_dir {
 		while true ; do
 			restic --host $2 backup /root_fs$1 &> restic_check.log
 			if [ $? -ne 0 ]; then
-				if grep -q "repository is already locked by" restic_check.log ; then
+				if grep -q "repository is already locked" restic_check.log ; then
 					echo "[INFO] Repository locked, waiting ... and trying to unlock before trying to backup again"
 					sleep $(($RANDOM % 600))
 					restic unlock
@@ -86,7 +86,7 @@ function backup_file {
 	while true ; do
 		cat $1 | restic backup --host $3 --stdin --stdin-filename $2 &> restic_check.log
 		if [ $? -ne 0 ]; then
-			if grep -q "repository is already locked by" restic_check.log ; then
+			if grep -q "repository is already locked" restic_check.log ; then
 				echo "[INFO] Repository locked, waiting ... and trying to unlock before trying to backup again"
 				sleep $(($RANDOM % 600))
 				restic unlock
