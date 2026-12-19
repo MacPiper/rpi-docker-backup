@@ -1,5 +1,15 @@
 #!/bin/bash
 
+DOCKER_SOCKET=/var/run/docker.sock
+
+# Call the Docker Engine API: docker_api METHOD PATH [curl options...]
+# Uses the API version of the Docker daemon (DOCKER_API_VERSION, detected at startup)
+function docker_api {
+	local method=$1 path=$2
+	shift 2
+	curl -s --unix-socket "$DOCKER_SOCKET" -X "$method" "$@" "http://localhost/v${DOCKER_API_VERSION}${path}"
+}
+
 # Sleep until the given time of the day (today or the next day)
 sleep_until() {
 	local now next slp
@@ -94,7 +104,7 @@ function backup_file {
 }
 
 function control_container {
-	curl -s --unix-socket /var/run/docker.sock -X POST http:/v1.41/containers/$1/$2
+	docker_api POST /containers/$1/$2
 	echo "[INFO] "$2"(p)ing container" $1
 }
 
@@ -104,7 +114,7 @@ function run_backup {
 	count_failure=0
 
 	# List all the containers
-	containers=$(curl -s --unix-socket /var/run/docker.sock http:/v1.26/containers/json)
+	containers=$(docker_api GET /containers/json)
 	for container_id in $(echo $containers | jq ".[].Id") ; do
 		container=$(echo $containers | jq -c ".[] | select(.Id==$container_id)")
 
@@ -133,16 +143,16 @@ function run_backup {
 		# Backup the databases labelled with "napnap75.backup.databases"
 		if $(echo $container | jq ".Labels | has(\"napnap75.backup.databases\")") ; then
 			container_id=$(echo $container_id | sed "s/\"//g")
-			database_password=$(curl -s --unix-socket /var/run/docker.sock http:/v1.26/containers/$container_id/json | jq -r ".Config.Env[] | match(\"MYSQL_ROOT_PASSWORD=(.*)\") | .captures[0].string")
+			database_password=$(docker_api GET /containers/$container_id/json | jq -r ".Config.Env[] | match(\"MYSQL_ROOT_PASSWORD=(.*)\") | .captures[0].string")
 			for database_name in $(echo $container | jq -r ".Labels | .[\"napnap75.backup.databases\"]") ; do
 				echo "[INFO] Backing up database" $database_name "for container" $container_name
 				if [[ "$database_password" != "" ]] ; then
-					exec_id=$(curl -s --unix-socket /var/run/docker.sock -X POST -H "Content-Type: application/json" -d '{"AttachStdout":true,"AttachStderr":true,"Tty":true,"Cmd":["/bin/bash", "-c", "mysqldump -p'$database_password' --databases '$database_name'"]}' http:/v1.26/containers/$container_id/exec | jq ".Id" | sed "s/\"//g")
+					exec_id=$(docker_api POST /containers/$container_id/exec -H "Content-Type: application/json" -d '{"AttachStdout":true,"AttachStderr":true,"Tty":true,"Cmd":["/bin/bash", "-c", "mysqldump -p'$database_password' --databases '$database_name'"]}' | jq ".Id" | sed "s/\"//g")
 				else
-					exec_id=$(curl -s --unix-socket /var/run/docker.sock -X POST -H "Content-Type: application/json" -d '{"AttachStdout":true,"AttachStderr":true,"Tty":true,"Cmd":["/bin/bash", "-c", "mysqldump --databases '$database_name'"]}' http:/v1.26/containers/$container_id/exec | jq ".Id" | sed "s/\"//g")
+					exec_id=$(docker_api POST /containers/$container_id/exec -H "Content-Type: application/json" -d '{"AttachStdout":true,"AttachStderr":true,"Tty":true,"Cmd":["/bin/bash", "-c", "mysqldump --databases '$database_name'"]}' | jq ".Id" | sed "s/\"//g")
 				fi
-				curl -s --unix-socket /var/run/docker.sock -X POST -H "Content-Type: application/json" -d '{"Detach":false,"Tty":false}' http:/v1.26/exec/$exec_id/start | gzip > /tmp/database_backup.gz
-				exit_code=$(curl -s --unix-socket /var/run/docker.sock http:/v1.26/exec/$exec_id/json | jq ".ExitCode")
+				docker_api POST /exec/$exec_id/start -H "Content-Type: application/json" -d '{"Detach":false,"Tty":false}' | gzip > /tmp/database_backup.gz
+				exit_code=$(docker_api GET /exec/$exec_id/json | jq ".ExitCode")
 				if [ $exit_code -ne 0 ]; then
 					echo "[ERROR] Unable to backup database $database_name from container $container_name"
 					cat /tmp/database_backup.gz | gzip -d
@@ -171,8 +181,20 @@ function run_backup {
 	restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75 --prune
 }
 
+# Detect the API version of the Docker daemon (the unversioned /version endpoint works with every version)
+if [ ! -S "$DOCKER_SOCKET" ] ; then
+	echo "[ERROR] Docker socket $DOCKER_SOCKET not found. Have you mounted it with the following option : '-v /var/run/docker.sock:/var/run/docker.sock:ro' ?"
+	exit 1
+fi
+DOCKER_API_VERSION=$(curl -s --unix-socket "$DOCKER_SOCKET" http://localhost/version | jq -r '.ApiVersion // empty')
+if [[ "$DOCKER_API_VERSION" == "" ]] ; then
+	echo "[ERROR] Unable to get the API version from the Docker daemon"
+	exit 1
+fi
+echo "[INFO] Using Docker API version $DOCKER_API_VERSION"
+
 # Use the name of the Docker host (instead of the random container id) as hostname for the snapshots
-NODE_NAME=$(curl -s --unix-socket /var/run/docker.sock http:/v1.26/info | jq -r '.Name // empty')
+NODE_NAME=$(docker_api GET /info | jq -r '.Name // empty')
 if [[ "$NODE_NAME" != "" ]] ; then
 	echo "[INFO] Using Docker host name $NODE_NAME instead of $HOSTNAME as hostname"
 	HOSTNAME="$NODE_NAME"

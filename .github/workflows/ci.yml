@@ -42,6 +42,37 @@ jobs:
             "$IMAGE" restic snapshots --json \
             | jq -e --arg p "/root_fs$PWD/backup" 'any(.[].paths[]; . == $p)'
 
+      - name: Test Docker API version and stop/start of containers
+        run: |
+          mkdir -p backup-stopstart && echo "stopstart" > backup-stopstart/file
+          docker run -d --name app.with.dots --label "napnap75.backup.dirs=$PWD/backup-stopstart" \
+            --label "napnap75.backup.stopstart=true" alpine sleep infinity
+          since=$(date +%s)
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once | tee backup.log
+          # the API version of the daemon is used
+          grep -F "[INFO] Using Docker API version $(docker version --format '{{.Server.APIVersion}}')" backup.log
+          # the container was stopped and started again (by its full name, which contains dots)
+          events=$(docker events --since "$since" --until "$(date +%s)" --filter container=app.with.dots --format '{{.Action}}' | tr '\n' ' ')
+          echo "events: $events"
+          [[ "$events" == *stop*start* ]]
+          [ "$(docker inspect -f '{{.State.Running}}' app.with.dots)" == "true" ]
+          docker rm -f app.with.dots
+
+      - name: Test missing Docker socket
+        run: |
+          set +e
+          docker run --rm -e "RESTIC_REPOSITORY=/restic_repo" -e "RESTIC_PASSWORD=x" \
+            "$IMAGE" /bin/docker-backup.sh run-once > nosocket.log 2>&1
+          rc=$?
+          set -e
+          cat nosocket.log
+          [ $rc -ne 0 ]
+          grep -F "[ERROR] Docker socket /var/run/docker.sock not found" nosocket.log
+
       - name: Test InfluxDB notification
         run: |
           docker run -d --network "$NET" -p 8086:8086 --name influxdb influxdb:1.8
@@ -102,5 +133,5 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          docker rm -f influxdb mariadb sftp-test-server || true
+          docker rm -f app.with.dots influxdb mariadb sftp-test-server || true
           docker network rm "$NET" || true
