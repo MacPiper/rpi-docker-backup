@@ -12,7 +12,7 @@ This image contains :
 This image runs a backup every day (at the time set in `BACKUP_TIME`, or at a random time between midnight and 7 AM chosen at container start) on all the containers running on the host. For each container, the script will backup the following parts (depending on the container labels) :
 - The directories specified by the label `napnap75.backup.dirs`
 - The databases specified by the label `napnap75.backup.databases` (must be a MySQL/MariaDB database)
-- *Planned, not implemented yet:* the volumes specified by the label `napnap75.backup.volumes`
+- The volumes specified by the label `napnap75.backup.volumes`
 
 After each backup run, old snapshots are removed with `restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75 --prune`.
 
@@ -57,10 +57,10 @@ Note : the SSH host key of the remote host is not verified (`StrictHostKeyChecki
 On your other containers (because the Docker socket is mounted on the backup container, the script will be able to read it directly), add the following labels to tell what to backup. Multiple values are separated by **spaces** (so paths and names must not contain spaces) :
 - `napnap75.backup.dirs=%DIRECTORY_ON_THE_HOST% %ANOTHER_DIRECTORY%` to backup directories from the Docker host
 - `napnap75.backup.databases=%DATABASE_NAME% %ANOTHER_DATABASE%` to backup MySQL/MariaDB databases (the environment variable `MYSQL_ROOT_PASSWORD` must be set with the root password on localhost or the root user must have no password on localhost; `MARIADB_ROOT_PASSWORD` is not supported yet; the container must provide `bash` and `mysqldump`, which MariaDB 11+ images no longer do)
-- `napnap75.backup.volumes=%VOLUME_NAME% %ANOTHER_VOLUME%` to backup Docker volumes — **planned, not implemented yet** (the label is currently ignored). Until then, use `napnap75.backup.dirs` with the volume's directory on the host (e.g. `/var/lib/docker/volumes/%VOLUME_NAME%/_data`).
+- `napnap75.backup.volumes=%VOLUME_NAME% %ANOTHER_VOLUME%` to backup Docker volumes (local driver). For a container started by Docker Compose, the volume name as written in the compose file is enough (the compose project prefix, e.g. `myproject_data` for `data`, is added automatically if needed). The data is backed up from the volume's directory on the host (e.g. `/root_fs/var/lib/docker/volumes/%VOLUME_NAME%/_data` in the snapshot).
 
 # Usage (additional functionalities)
-- If the script shall stop the container during backup, add the label `napnap75.backup.stopstart` to the container. Otherwise it will remain running during backup, in case of
+- If the script shall stop the container during backup, add the label `napnap75.backup.stopstart` to the container (it is stopped once for all its directories and volumes, databases are dumped while it is running). Otherwise it will remain running during backup, in case of
   modifications during the backup it may be unusable.
 - The script is able to post a message to a Slack webhook when a backup is finished or failed. Add the `SLACK_URL` environment variable with the URL of your Slack webhook.
 - The script is able to store the results of the backup to an InfluxDB (1.x) database. Add the `INFLUXDB_URL` environment variable with the URL of your database.
@@ -74,10 +74,11 @@ If you want to troubleshoot or manage your backups, run `docker exec -it %NAME_O
 To run a single backup immediately (e.g. for testing), start the container with the command `/bin/docker-backup.sh run-once`.
 
 # Examples
-## Backup a directory or a database to a local repo (docker run on a single host)
+## Backup a directory, a volume or a database to a local repo (docker run on a single host)
 1. Run the backup script container : `docker run -d -v /home/backup/repo:/restic_repo -e "RESTIC_REPOSITORY=/restic_repo" -v /home/backup/password:/restic_pass -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro rpi-docker-backup`
 2. Run a Transmission container and tell the backup script to backup its home directory : `docker run -d -v /home/transmission:/config --label "napnap75.backup.dirs=/home/transmission" lscr.io/linuxserver/transmission:latest`
-3. Run a MariaDB container and tell the backup script to backup the mysql database : `docker run -e "MYSQL_ROOT_PASSWORD=my-secret-pw" --label "napnap75.backup.databases=mysql" -d mariadb:10.11`
+3. Same with a volume : `docker run -d -v transmission_config:/config --label "napnap75.backup.volumes=transmission_config" lscr.io/linuxserver/transmission:latest`
+4. Run a MariaDB container and tell the backup script to backup the mysql database : `docker run -e "MYSQL_ROOT_PASSWORD=my-secret-pw" --label "napnap75.backup.databases=mysql" -d mariadb:10.11`
 
 ## Backup a directory to a sftp repo (docker compose)
 This compose file runs the backup container and an example application whose data directory is backed up. The restic password and the SSH key are passed as Compose secrets (files on the host).

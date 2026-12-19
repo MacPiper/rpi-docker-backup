@@ -108,6 +108,20 @@ function control_container {
 	echo "[INFO] "$2"(p)ing container" $1
 }
 
+# Print the mountpoint on the host of a volume, given by its name or by its name inside a compose project
+# volume_mountpoint NAME [COMPOSE_PROJECT]
+function volume_mountpoint {
+	local name mountpoint
+	for name in "$1" ${2:+"${2}_$1"} ; do
+		mountpoint=$(docker_api GET "/volumes/$name" | jq -r '.Mountpoint // empty')
+		if [[ "$mountpoint" != "" ]] ; then
+			echo "$mountpoint"
+			return 0
+		fi
+	done
+	return 1
+}
+
 # Find all the directories to backup and call backup_dir for each one
 function run_backup {
 	count_success=0
@@ -121,14 +135,29 @@ function run_backup {
 		# Get the name (without the leading slash)
 		container_name=$(echo $container | jq -r ".Names | .[0]" | sed 's#^/##')
 
-		# Backup the dirs labelled with "napnap75.backup.dirs"
-		if $(echo $container | jq ".Labels | has(\"napnap75.backup.dirs\")") ; then
-			for dir_name in $(echo $container | jq -r ".Labels | .[\"napnap75.backup.dirs\"]") ; do
-				if $(echo $container | jq ".Labels | has(\"napnap75.backup.stopstart\")") ; then
-					control_container $container_name stop
-				else
-					echo "[INFO] Not stopping container"
-				fi
+		# Backup the dirs labelled with "napnap75.backup.dirs" and the volumes labelled with "napnap75.backup.volumes"
+		dirs=$(echo $container | jq -r '.Labels["napnap75.backup.dirs"] // empty')
+		volumes=$(echo $container | jq -r '.Labels["napnap75.backup.volumes"] // empty')
+		project=$(echo $container | jq -r '.Labels["com.docker.compose.project"] // empty')
+		for volume_name in $volumes ; do
+			mountpoint=$(volume_mountpoint "$volume_name" "$project")
+			if [[ "$mountpoint" == "" ]] ; then
+				echo "[ERROR] Volume $volume_name of container $container_name not found"
+				((++count_failure))
+			else
+				echo "[INFO] Volume $volume_name of container $container_name is stored in $mountpoint"
+				dirs="$dirs $mountpoint"
+			fi
+		done
+		if [[ "${dirs// /}" != "" ]] ; then
+			# Stop the container (once for all its dirs and volumes) if labelled with "napnap75.backup.stopstart"
+			stopstart=$(echo $container | jq '.Labels | has("napnap75.backup.stopstart")')
+			if [[ "$stopstart" == "true" ]] ; then
+				control_container $container_name stop
+			else
+				echo "[INFO] Not stopping container $container_name"
+			fi
+			for dir_name in $dirs ; do
 				echo "[INFO] Backing up dir" $dir_name "for container" $container_name
 				backup_dir $dir_name $1
 				if [ $? -ne 0 ]; then
@@ -136,8 +165,10 @@ function run_backup {
 				else
 					((++count_success))
 				fi
-				control_container $container_name start
 			done
+			if [[ "$stopstart" == "true" ]] ; then
+				control_container $container_name start
+			fi
 		fi
 
 		# Backup the databases labelled with "napnap75.backup.databases"

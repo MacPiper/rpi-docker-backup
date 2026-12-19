@@ -62,6 +62,38 @@ jobs:
           [ "$(docker inspect -f '{{.State.Running}}' app.with.dots)" == "true" ]
           docker rm -f app.with.dots
 
+      - name: Test volume backup
+        run: |
+          # a plain volume and a volume created by a compose project "ciproj" (named "ciproj_data")
+          docker volume create ci-plain-vol
+          docker volume create ciproj_data
+          docker run --rm -v ci-plain-vol:/v alpine sh -c 'echo plain-volume > /v/file'
+          docker run --rm -v ciproj_data:/v alpine sh -c 'echo compose-volume > /v/file'
+          docker run -d --name app-plain-vol -v ci-plain-vol:/data \
+            --label "napnap75.backup.volumes=ci-plain-vol missing-vol" alpine sleep infinity
+          docker run -d --name app-compose-vol -v ciproj_data:/data \
+            --label "com.docker.compose.project=ciproj" --label "napnap75.backup.volumes=data" \
+            --label "napnap75.backup.stopstart=true" alpine sleep infinity
+          docker run --rm \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once | tee volumes.log
+          grep -F "[ERROR] Volume missing-vol of container app-plain-vol not found" volumes.log
+          grep -F "[INFO] stop(p)ing container app-compose-vol" volumes.log
+          # the files of both volumes are in the repository
+          for v in ci-plain-vol:plain-volume ciproj_data:compose-volume ; do
+            mp=$(docker volume inspect -f '{{.Mountpoint}}' "${v%%:*}")
+            content=$(docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              "$IMAGE" restic dump --path "/root_fs$mp" latest "/root_fs$mp/file")
+            echo "$mp: $content"
+            [ "$content" == "${v#*:}" ]
+          done
+          docker rm -f app-plain-vol app-compose-vol
+          docker volume rm ci-plain-vol ciproj_data
+
       - name: Test scheduled backup with BACKUP_TIME
         run: |
           # start time one minute from now in the container's time zone
@@ -78,7 +110,8 @@ jobs:
             "$IMAGE"
           ok=false
           for i in $(seq 150); do
-            docker logs docker-backup-scheduled 2>&1 | grep -q "Remove old snapshots" && ok=true && break
+            # finished when the script schedules the next run (second "sleep ..." line)
+            [ "$(docker logs docker-backup-scheduled 2>&1 | grep -c '^sleep ')" -ge 2 ] && ok=true && break
             sleep 1
           done
           docker logs docker-backup-scheduled
@@ -167,5 +200,6 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          docker rm -f app.with.dots docker-backup-scheduled docker-backup-invalid influxdb mariadb sftp-test-server || true
+          docker rm -f app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb mariadb sftp-test-server || true
           docker network rm "$NET" || true
+          docker volume rm ci-plain-vol ciproj_data || true
