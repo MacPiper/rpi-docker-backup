@@ -45,7 +45,7 @@ Or use the provided `docker-compose.yml` together with a `.env` file (see `sampl
 Note : the SSH host key of the remote host is not verified (`StrictHostKeyChecking no`).
 
 ## S3 backup
-5. Set the `RESTIC_REPOSITORY` environment variable to the form `s3:%URL_OF_YOUR_S3_BUCKET%`.
+5. Set the `RESTIC_REPOSITORY` environment variable to the form `s3:%URL_OF_YOUR_S3_BUCKET%`. Create the bucket before (restic retries for up to 15 minutes if it does not exist; an empty bucket is initialised automatically).
 6. Set the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` variables to your access and secret key (these values could be the absolute path of a file inside the container containing the secret, especially to use with Docker secrets).
 
 ## Optional settings
@@ -122,4 +122,4 @@ secrets:
 # Development
 - `make build` builds the image, `make test-local` runs a backup against a test repository in `/tmp/restic_repo`, `make clean` removes the test files.
 - `make shell` opens a bash in the container with the configuration from `docker-compose.yml`/`.env` (instead of starting the backup loop), `make debug-once` runs a single backup with trace output (`bash -x`).
-- The GitHub Actions workflow (`.github/workflows/ci.yml`) builds the image and tests backups to a local repository, to an SFTP server, of a MariaDB database and the InfluxDB notification.
+- The GitHub Actions workflow (`.github/workflows/ci.yml`) builds the image and tests backups to a local, SFTP and S3 repository, of directories (restored and compared), volumes and MariaDB/MySQL databases (restored), stop/start of containers, the scheduled start time, waiting for a locked repository, error cases and the Slack/InfluxDB notifications.

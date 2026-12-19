@@ -222,6 +222,88 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: Test restore of multiple directories
+        run: |
+          mkdir -p multi/a multi/b/sub
+          echo "file a" > multi/a/file
+          head -c 100000 /dev/urandom > multi/b/sub/random.bin
+          docker run -d --name app-multi --label "napnap75.backup.dirs=$PWD/multi/a $PWD/multi/b" alpine sleep infinity
+          docker run --rm \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once | tee multi.log
+          docker rm -fv app-multi
+          ! grep -F "[ERROR]" multi.log
+          # restore both directories and compare them with the originals
+          mkdir -p restore
+          for d in a b ; do
+            docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              -v "$PWD/restore:/restore" \
+              "$IMAGE" restic restore latest --path "/root_fs$PWD/multi/$d" --target /restore
+          done
+          diff -r multi/a "restore/root_fs$PWD/multi/a"
+          diff -r multi/b "restore/root_fs$PWD/multi/b"
+
+      - name: Test Slack notifications and wrong password
+        run: |
+          # minimal webhook receiver printing the posted Slack messages
+          docker run -d --name slack-mock --network "$NET" python:3-alpine python -u -c '
+          import http.server, urllib.parse
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                  print("MESSAGE", urllib.parse.unquote_plus(body), flush=True)
+                  self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+          http.server.HTTPServer(("", 8080), H).serve_forever()'
+          sleep 3
+          # successful backup
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -e "SLACK_URL=http://slack-mock:8080/hook" --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once
+          # wrong password: the script must fail and report it
+          set +e
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" -e "RESTIC_PASSWORD=wrong" \
+            -e "SLACK_URL=http://slack-mock:8080/hook" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once > wrongpw.log 2>&1
+          rc=$?
+          set -e
+          cat wrongpw.log
+          [ $rc -ne 0 ]
+          grep -F "[ERROR] Unable to check the connection and the repository" wrongpw.log
+          docker logs slack-mock 2>&1 | tee slack.log
+          docker rm -fv slack-mock
+          grep -E "MESSAGE .*Backup finished on host .* : 1 succeeded, 0 failed" slack.log
+          grep -E "MESSAGE .*Unable to connect to repository /restic_repo" slack.log
+
+      - name: Test S3 repository with credentials in files
+        run: |
+          docker run -d --name s3-test-server --network "$NET" \
+            -e ROOT_ACCESS_KEY=ciuser -e ROOT_SECRET_KEY=cipassword123 versity/versitygw:latest posix /tmp
+          printf 'ciuser' > s3_key ; printf 'cipassword123' > s3_secret
+          sleep 3
+          # the bucket must exist (restic retries for a long time if it does not)
+          docker run --rm --network "$NET" "$IMAGE" curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" \
+            --user ciuser:cipassword123 -X PUT http://s3-test-server:7070/cibucket
+          docker run --rm --network "$NET" \
+            -e "RESTIC_REPOSITORY=s3:http://s3-test-server:7070/cibucket" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -v "$PWD/s3_key:/run/s3_key:ro" -e "AWS_ACCESS_KEY_ID=/run/s3_key" \
+            -v "$PWD/s3_secret:/run/s3_secret:ro" -e "AWS_SECRET_ACCESS_KEY=/run/s3_secret" \
+            --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once | tee s3.log
+          ! grep -F "[ERROR]" s3.log
+          grep -E "^snapshot [0-9a-f]+ saved" s3.log
+          docker rm -fv s3-test-server
+
       - name: Test SFTP repository
         run: |
           ssh-keygen -q -t ed25519 -N "" -f id_sftp
@@ -242,6 +324,6 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          docker rm -fv lock-holder app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb db-test sftp-test-server || true
+          docker rm -fv lock-holder app-multi slack-mock s3-test-server app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb db-test sftp-test-server || true
           docker network rm "$NET" || true
           docker volume rm ci-plain-vol ciproj_data || true
