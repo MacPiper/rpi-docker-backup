@@ -34,16 +34,18 @@ function check_repository {
 
 	# If it does not exist, create it (and ignore any other kind of error)
 	if grep -q -E 'Is there a repository at the following location|file does not exist' restic_check.log ; then
-		# Wait a random amount of time to make sure two nodes will not try to do it at the same time
-		echo "[INFO] Repository not found, waiting a bit before trying to create it ..."
-		sleep $(($RANDOM % 300))
+		if [[ "$SWARM_MODE" == "true" ]] ; then
+			# In swarm mode wait a random amount of time to make sure two nodes will not try to do it at the same time
+			echo "[INFO] Repository not found, waiting a bit before trying to create it (swarm mode) ..."
+			sleep $(($RANDOM % 300))
 
-		# Check again to make sure it has not been initialised while waiting
-		restic check &> restic_check.log
-		return_value=$?
+			# Check again to make sure it has not been initialised while waiting
+			restic check &> restic_check.log
+			return_value=$?
+		fi
 		if grep -q -E 'Is there a repository at the following location|file does not exist' restic_check.log ; then
 			# Then manually create it
-			echo "[INFO] ... It's time, creating it"
+			echo "[INFO] Repository not found, creating it"
 			restic init &> restic_check.log
 			return_value=$?
 		else
@@ -184,11 +186,17 @@ function run_backup {
 	restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75 --prune
 }
 
-# Set the hostname to the node name when used with Docker Swarm
-NODE_NAME=$(curl -s --unix-socket /var/run/docker.sock http:/v1.26/info | jq -r ".Name")
+# Use the name of the Docker host (instead of the random container id) as hostname for the snapshots
+# and detect whether the Docker host is part of a swarm
+DOCKER_INFO=$(curl -s --unix-socket /var/run/docker.sock http:/v1.26/info)
+NODE_NAME=$(echo "$DOCKER_INFO" | jq -r '.Name // empty')
+SWARM_MODE=$(echo "$DOCKER_INFO" | jq -r '.Swarm.LocalNodeState == "active"')
 if [[ "$NODE_NAME" != "" ]] ; then
-	echo "[INFO] Swarm mode detected, using node name $NODE_NAME instead of $HOSTNAME as hostname"
+	echo "[INFO] Using Docker host name $NODE_NAME instead of $HOSTNAME as hostname"
 	HOSTNAME="$NODE_NAME"
+fi
+if [[ "$SWARM_MODE" == "true" ]] ; then
+	echo "[INFO] Swarm mode detected"
 fi
 
 # When used with SFTP set the SSH configuration file

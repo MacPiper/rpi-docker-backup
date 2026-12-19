@@ -57,6 +57,7 @@ jobs:
           curl -sf -G http://localhost:8086/query --data-urlencode "db=supervision" \
             --data-urlencode "q=SELECT * FROM backups" | tee influx.json
           jq -e '.results[0].series[0].name == "backups"' influx.json
+          docker rm -f influxdb
 
       - name: Test database backup
         run: |
@@ -79,6 +80,7 @@ jobs:
             -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
             "$IMAGE" restic snapshots --json \
             | jq -e 'any(.[].paths[]; endswith("mysql.sql.gz"))'
+          docker rm -f mariadb
 
       - name: Test SFTP repository
         run: |
