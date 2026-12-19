@@ -9,7 +9,7 @@ This image is based on the official [Alpine Linux image](https://hub.docker.com/
 This image contains :
 - [Restic](https://restic.net/) (installed from the Alpine package repository).
 
-This image runs a backup every night (at a random time between midnight and 7 AM, chosen at container start) on all the containers running on the host. For each container, the script will backup the following parts (depending of the container labels) :
+This image runs a backup every night (at a random time between midnight and 7 AM, chosen at container start) on all the containers running on the host. For each container, the script will backup the following parts (depending on the container labels) :
 - The directories specified by the label `napnap75.backup.dirs`
 - The databases specified by the label `napnap75.backup.databases` (must be a MySQL/MariaDB database)
 - *Planned, not implemented yet:* the volumes specified by the label `napnap75.backup.volumes`
@@ -21,7 +21,7 @@ There is no published image for this fork, build it yourself (on the machine whe
 ```
 docker build -t rpi-docker-backup .
 ```
-Or use the provided `docker-compose.yml` together with a `.env` file (see `sample.env`).
+Or use the provided `docker-compose.yml` together with a `.env` file (see `sample.env`) : `docker compose up -d --build`.
 
 # Usage (installation)
 ## Common rules
@@ -29,7 +29,7 @@ Or use the provided `docker-compose.yml` together with a `.env` file (see `sampl
 2. Map the Docker socket inside the container (this will allow the script to discover automatically the containers and list the things to backup).
 3. Set the password used by Restic to protect the repository, either:
    - the `RESTIC_PASSWORD` environment variable to the password itself, or
-   - the `RESTIC_PASSWORD_FILE` environment variable to the name of a file containing the password. I advise to make this file available through Docker Swarm secrets.
+   - the `RESTIC_PASSWORD_FILE` environment variable to the name of a file containing the password. I advise to make this file available through Docker secrets (see the compose example below).
 4. Set the `RESTIC_REPOSITORY` environment variable to the description of the repository (see below).
 
 ## Local backup
@@ -37,30 +37,32 @@ Or use the provided `docker-compose.yml` together with a `.env` file (see `sampl
 6. Set `RESTIC_REPOSITORY` environment variable to the path (inside the container) of this directory.
 
 ## SFTP backup
-5. Set the `RESTIC_REPOSITORY` environment variable to the form `sftp:%USERNAME_ON_THE_REMOTE_HOST%@%NAME_OFF_THE_REMOTE_HOST%:%DIRECTORY_WHERE_TO_BACKUP_ON_THE_REMOTE_HOST%`.
-6. Set the `SFTP_HOST` environment variable to the name of the remote host.
-7. Set the `SFTP_KEY` environment variable to the name of a file (inside the container) containing the SSH key that will be used to connect to the remote host. I advise to make this key available through Docker Swarm secrets.
+5. Set the `RESTIC_REPOSITORY` environment variable to the form `sftp:%USERNAME_ON_THE_REMOTE_HOST%@%NAME_OF_THE_REMOTE_HOST%:%DIRECTORY_WHERE_TO_BACKUP_ON_THE_REMOTE_HOST%`.
+6. Set the `SFTP_HOST` environment variable to the name of the remote host (the same name as in `RESTIC_REPOSITORY`, it is used for the SSH configuration).
+7. Set the `SFTP_KEY` environment variable to the name of a file (inside the container) containing the SSH key that will be used to connect to the remote host. I advise to make this key available through Docker secrets (see the compose example below).
 8. If it's not 22, set the `SFTP_PORT` environment variable to the SSH port number on the remote host.
+
+Note : the SSH host key of the remote host is not verified (`StrictHostKeyChecking no`).
 
 ## S3 backup
 5. Set the `RESTIC_REPOSITORY` environment variable to the form `s3:%URL_OF_YOUR_S3_BUCKET%`.
-6. Set the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` variables to your access and secret key (these values could be the absolute path of a file inside the container containing the secret, especially to use with Docker Swarm secrets).
+6. Set the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` variables to your access and secret key (these values could be the absolute path of a file inside the container containing the secret, especially to use with Docker secrets).
 
 ## Optional settings
 - `TZ` : time zone used for the backup schedule and the log output, e.g. `TZ=Europe/Berlin`.
 - `NO_CHECK=true` : skip the `restic check` of the repository at container start.
 
 # Usage (telling what to backup)
-On your other containers (because the Docker socket is mounted on the backup container, the script will be able to read it directly), add the following labels to tell what to backup. Multiple values are separated by **spaces** :
+On your other containers (because the Docker socket is mounted on the backup container, the script will be able to read it directly), add the following labels to tell what to backup. Multiple values are separated by **spaces** (so paths and names must not contain spaces) :
 - `napnap75.backup.dirs=%DIRECTORY_ON_THE_HOST% %ANOTHER_DIRECTORY%` to backup directories from the Docker host
-- `napnap75.backup.databases=%DATABASE_NAME% %ANOTHER_DATABASE%` to backup MySQL/MariaDB databases (the environment variable MYSQL_ROOT_PASSWORD must be set with the root password on localhost or the root user must have no password on localhost; the container must provide `bash` and `mysqldump`)
+- `napnap75.backup.databases=%DATABASE_NAME% %ANOTHER_DATABASE%` to backup MySQL/MariaDB databases (the environment variable `MYSQL_ROOT_PASSWORD` must be set with the root password on localhost or the root user must have no password on localhost; `MARIADB_ROOT_PASSWORD` is not supported yet; the container must provide `bash` and `mysqldump`, which MariaDB 11+ images no longer do)
 - `napnap75.backup.volumes=%VOLUME_NAME% %ANOTHER_VOLUME%` to backup Docker volumes — **planned, not implemented yet** (the label is currently ignored). Until then, use `napnap75.backup.dirs` with the volume's directory on the host (e.g. `/var/lib/docker/volumes/%VOLUME_NAME%/_data`).
 
-# Usage (additional functionnalities)
+# Usage (additional functionalities)
 - If the script shall stop the container during backup, add the label `napnap75.backup.stopstart` to the container. Otherwise it will remain running during backup, in case of
   modifications during the backup it may be unusable.
 - The script is able to post a message to a Slack webhook when a backup is finished or failed. Add the `SLACK_URL` environment variable with the URL of your Slack webhook.
-- The script is able to store the results of the backup to a InfluxDB (1.x) database. Add the `INFLUXDB_URL` environment variable with the URL of your database.
+- The script is able to store the results of the backup to an InfluxDB (1.x) database. Add the `INFLUXDB_URL` environment variable with the URL of your database.
 
 # Usage (troubleshooting / managing backups)
 If you want to troubleshoot or manage your backups, run `docker exec -it %NAME_OF_YOUR_CONTAINER% bash` with a running container and use the `restic` command (see https://restic.readthedocs.io/en/stable/manual.html) :
@@ -72,15 +74,14 @@ To run a single backup immediately (e.g. for testing), start the container with 
 
 # Examples
 ## Backup a directory or a database to a local repo (docker run on a single host)
-1. Run the backup script container : `docker run -v /home/backup:/restic_repo -e "RESTIC_REPOSITORY=/restic_repo" -v /home/backup/password:/restic_pass -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro rpi-docker-backup`
-2. Run a Transmission container and tell the backup script to backup its home directory : `docker run -v /home/transmission:/home -v /home/media:/media --label "napnap75.backup.dirs=/home/transmission" napnap75/rpi-transmission:latest`
+1. Run the backup script container : `docker run -d -v /home/backup/repo:/restic_repo -e "RESTIC_REPOSITORY=/restic_repo" -v /home/backup/password:/restic_pass -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro rpi-docker-backup`
+2. Run a Transmission container and tell the backup script to backup its home directory : `docker run -d -v /home/transmission:/config --label "napnap75.backup.dirs=/home/transmission" lscr.io/linuxserver/transmission:latest`
 3. Run a MariaDB container and tell the backup script to backup the mysql database : `docker run -e "MYSQL_ROOT_PASSWORD=my-secret-pw" --label "napnap75.backup.databases=mysql" -d mariadb:10.11`
 
-## Backup a directory to a sftp repo (docker stack on a swarm)
-This stack file will run one backup instance on each node of the swarm and backup the data directory of the portainer container. The image `rpi-docker-backup` must be available on each node.
+## Backup a directory to a sftp repo (docker compose)
+This compose file runs the backup container and an example application whose data directory is backed up. The restic password and the SSH key are passed as Compose secrets (files on the host).
 ```
-version: "3.1"
-services :
+services:
   portainer:
     image: portainer/portainer-ce:latest
     ports:
@@ -90,15 +91,14 @@ services :
       - /var/run/docker.sock:/var/run/docker.sock
     labels:
       - "napnap75.backup.dirs=/home/portainer"
-    deploy:
-      placement:
-        constraints: [node.role == manager]
   docker-backup:
-    image: rpi-docker-backup
+    build: .
+    restart: unless-stopped
     volumes:
       - /:/root_fs:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
+      - TZ=Europe/Berlin
       - SFTP_HOST=myhost.com
       - SFTP_PORT=22
       - SFTP_KEY=/run/secrets/private.key
@@ -109,11 +109,14 @@ services :
     secrets:
       - private.key
       - restic.password
-    deploy:
-      mode: global
 secrets:
   private.key:
-    external: true
+    file: ./secrets/private.key
   restic.password:
-    external: true
+    file: ./secrets/restic.password
 ```
+
+# Development
+- `make build` builds the image, `make test-local` runs a backup against a test repository in `/tmp/restic_repo`, `make clean` removes the test files.
+- `make shell` opens a bash in the container with the configuration from `docker-compose.yml`/`.env` (instead of starting the backup loop), `make debug-once` runs a single backup with trace output (`bash -x`).
+- The GitHub Actions workflow (`.github/workflows/ci.yml`) builds the image and tests backups to a local repository, to an SFTP server, of a MariaDB database and the InfluxDB notification.

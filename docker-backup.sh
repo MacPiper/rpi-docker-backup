@@ -34,23 +34,9 @@ function check_repository {
 
 	# If it does not exist, create it (and ignore any other kind of error)
 	if grep -q -E 'Is there a repository at the following location|file does not exist' restic_check.log ; then
-		if [[ "$SWARM_MODE" == "true" ]] ; then
-			# In swarm mode wait a random amount of time to make sure two nodes will not try to do it at the same time
-			echo "[INFO] Repository not found, waiting a bit before trying to create it (swarm mode) ..."
-			sleep $(($RANDOM % 300))
-
-			# Check again to make sure it has not been initialised while waiting
-			restic check &> restic_check.log
-			return_value=$?
-		fi
-		if grep -q -E 'Is there a repository at the following location|file does not exist' restic_check.log ; then
-			# Then manually create it
-			echo "[INFO] Repository not found, creating it"
-			restic init &> restic_check.log
-			return_value=$?
-		else
-			echo "[INFO] ... Repository has been created while waiting so I have nothing to do"
-		fi
+		echo "[INFO] Repository not found, creating it"
+		restic init &> restic_check.log
+		return_value=$?
 	fi
 
 	cat restic_check.log
@@ -122,9 +108,8 @@ function run_backup {
 	for container_id in $(echo $containers | jq ".[].Id") ; do
 		container=$(echo $containers | jq -c ".[] | select(.Id==$container_id)")
 
-		# Get the name and namespace (in case of a container run in a swarm stack)
-		container_name=$(echo $container | jq -r ".Names | .[0]" | cut -d'.' -f1 | cut -d'/' -f2)
-		namespace=$(echo $container | jq -r ".Labels | .[\"com.docker.stack.namespace\"]")
+		# Get the name (without the leading slash)
+		container_name=$(echo $container | jq -r ".Names | .[0]" | sed 's#^/##')
 
 		# Backup the dirs labelled with "napnap75.backup.dirs"
 		if $(echo $container | jq ".Labels | has(\"napnap75.backup.dirs\")") ; then
@@ -187,16 +172,10 @@ function run_backup {
 }
 
 # Use the name of the Docker host (instead of the random container id) as hostname for the snapshots
-# and detect whether the Docker host is part of a swarm
-DOCKER_INFO=$(curl -s --unix-socket /var/run/docker.sock http:/v1.26/info)
-NODE_NAME=$(echo "$DOCKER_INFO" | jq -r '.Name // empty')
-SWARM_MODE=$(echo "$DOCKER_INFO" | jq -r '.Swarm.LocalNodeState == "active"')
+NODE_NAME=$(curl -s --unix-socket /var/run/docker.sock http:/v1.26/info | jq -r '.Name // empty')
 if [[ "$NODE_NAME" != "" ]] ; then
 	echo "[INFO] Using Docker host name $NODE_NAME instead of $HOSTNAME as hostname"
 	HOSTNAME="$NODE_NAME"
-fi
-if [[ "$SWARM_MODE" == "true" ]] ; then
-	echo "[INFO] Swarm mode detected"
 fi
 
 # When used with SFTP set the SSH configuration file
