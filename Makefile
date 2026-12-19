@@ -1,9 +1,6 @@
 build:
 	docker build -t napnap75/rpi-docker-backup:dev .
 
-build-debug:
-	docker build -t napnap75/rpi-docker-backup:dev -f Dockerfile.debug .
-
 test-init:
 	echo "1234567890" > restic_pass
 	mkdir -p backup
