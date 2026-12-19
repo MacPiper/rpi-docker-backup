@@ -1,24 +1,35 @@
 # Status
-[![Github link](https://assets-cdn.github.com/favicon.ico)](https://github.com/napnap75/rpi-docker-backup)
-[![Travis ling](https://cdn.travis-ci.org/images/favicon-076a22660830dc325cc8ed70e7146a59.png)](https://travis-ci.org/napnap75/rpi-docker-backup)
-[![Docker hub link](https://www.docker.com/favicon.ico)](https://hub.docker.com/r/napnap75/rpi-docker-backup/)
+[![CI](https://github.com/MacPiper/rpi-docker-backup/actions/workflows/ci.yml/badge.svg)](https://github.com/MacPiper/rpi-docker-backup/actions/workflows/ci.yml)
+
+Fork of [napnap75/rpi-docker-backup](https://github.com/napnap75/rpi-docker-backup).
 
 # Content
-This image is based [my own Alpine Linux base image](https://hub.docker.com/r/napnap75/rpi-alpine-base/).
+This image is based on the official [Alpine Linux image](https://hub.docker.com/_/alpine) and runs on every architecture Alpine supports (e.g. Raspberry Pi / ARM and x86_64).
 
 This image contains :
-- [Restic](https://restic.github.io/).
+- [Restic](https://restic.net/) (installed from the Alpine package repository).
 
-This image runs a backup every night (between midnight and 7 AM) on all the containers running on the host. For each container, the script will backup the followin parts (depending of the container labels) :
-- The volumes specified by the label `napnap75.backup.volumes`
+This image runs a backup every night (at a random time between midnight and 7 AM, chosen at container start) on all the containers running on the host. For each container, the script will backup the following parts (depending of the container labels) :
 - The directories specified by the label `napnap75.backup.dirs`
 - The databases specified by the label `napnap75.backup.databases` (must be a MySQL/MariaDB database)
+- *Planned, not implemented yet:* the volumes specified by the label `napnap75.backup.volumes`
+
+After each backup run, old snapshots are removed with `restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75 --prune`.
+
+# Build
+There is no published image for this fork, build it yourself (on the machine where it shall run, or with `docker buildx build --platform ...` for another architecture) :
+```
+docker build -t rpi-docker-backup .
+```
+Or use the provided `docker-compose.yml` together with a `.env` file (see `sample.env`).
 
 # Usage (installation)
 ## Common rules
 1. Map the root directory of your host with the `/root_fs` folder in the container (this will allow the script to access the files to backup).
 2. Map the Docker socket inside the container (this will allow the script to discover automatically the containers and list the things to backup).
-3. Set the `RESTIC_PASSWORD` environment variable to the name of a file containing the password used by Restic to protect the repository. I advise to make this password available through Docker Swarm secrets.
+3. Set the password used by Restic to protect the repository, either:
+   - the `RESTIC_PASSWORD` environment variable to the password itself, or
+   - the `RESTIC_PASSWORD_FILE` environment variable to the name of a file containing the password. I advise to make this file available through Docker Swarm secrets.
 4. Set the `RESTIC_REPOSITORY` environment variable to the description of the repository (see below).
 
 ## Local backup
@@ -28,58 +39,62 @@ This image runs a backup every night (between midnight and 7 AM) on all the cont
 ## SFTP backup
 5. Set the `RESTIC_REPOSITORY` environment variable to the form `sftp:%USERNAME_ON_THE_REMOTE_HOST%@%NAME_OFF_THE_REMOTE_HOST%:%DIRECTORY_WHERE_TO_BACKUP_ON_THE_REMOTE_HOST%`.
 6. Set the `SFTP_HOST` environment variable to the name of the remote host.
-7. Set the `SFTP_KEY` environment variable to the name of a file containing the SSH key that will be used to connect to the remote host. I advise to make this key available through Docker Swarm secrets.
+7. Set the `SFTP_KEY` environment variable to the name of a file (inside the container) containing the SSH key that will be used to connect to the remote host. I advise to make this key available through Docker Swarm secrets.
 8. If it's not 22, set the `SFTP_PORT` environment variable to the SSH port number on the remote host.
 
 ## S3 backup
 5. Set the `RESTIC_REPOSITORY` environment variable to the form `s3:%URL_OF_YOUR_S3_BUCKET%`.
-6. Set the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` variables to your access and secret key (these values could be the name of a file on the disk containing the secret, especially to use with Docker Swarm secrets).
+6. Set the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` variables to your access and secret key (these values could be the absolute path of a file inside the container containing the secret, especially to use with Docker Swarm secrets).
+
+## Optional settings
+- `TZ` : time zone used for the backup schedule and the log output, e.g. `TZ=Europe/Berlin`.
+- `NO_CHECK=true` : skip the `restic check` of the repository at container start.
 
 # Usage (telling what to backup)
-On your other containers (because the Docker socket is mounted on the backup container, the script will be able to read it directly), add the following labels to tell what to backup :
-- `napnap75.backup.dirs=%DIRECTORY_ON_THE_HOST%, %ANOTHER_DIRECTORY%` to backup directories from the Docker host
-- `napnap75.backup.volumes=%VOLUME_NAME%, %ANOTHER_VOLUME%` to backup Docker volumes
-- `napnap75.backup.databases=%DATABASE_NAME%, %ANOTHER_DATABASE%` to backup MySQL/MariaDB databases (the environment variable MYSQL_ROOT_PASSWORD must be set with the root password on localhost or the root user must have no password on localhost)
+On your other containers (because the Docker socket is mounted on the backup container, the script will be able to read it directly), add the following labels to tell what to backup. Multiple values are separated by **spaces** :
+- `napnap75.backup.dirs=%DIRECTORY_ON_THE_HOST% %ANOTHER_DIRECTORY%` to backup directories from the Docker host
+- `napnap75.backup.databases=%DATABASE_NAME% %ANOTHER_DATABASE%` to backup MySQL/MariaDB databases (the environment variable MYSQL_ROOT_PASSWORD must be set with the root password on localhost or the root user must have no password on localhost; the container must provide `bash` and `mysqldump`)
+- `napnap75.backup.volumes=%VOLUME_NAME% %ANOTHER_VOLUME%` to backup Docker volumes — **planned, not implemented yet** (the label is currently ignored). Until then, use `napnap75.backup.dirs` with the volume's directory on the host (e.g. `/var/lib/docker/volumes/%VOLUME_NAME%/_data`).
 
 # Usage (additional functionnalities)
 - If the script shall stop the container during backup, add the label `napnap75.backup.stopstart` to the container. Otherwise it will remain running during backup, in case of
   modifications during the backup it may be unusable.
 - The script is able to post a message to a Slack webhook when a backup is finished or failed. Add the `SLACK_URL` environment variable with the URL of your Slack webhook.
-- The script is able to store the results of the backup to a InfluxDB database. Add the `INFLUXDB_URL` environment variable with the URL of your database.
+- The script is able to store the results of the backup to a InfluxDB (1.x) database. Add the `INFLUXDB_URL` environment variable with the URL of your database.
 
 # Usage (troubleshooting / managing backups)
 If you want to troubleshoot or manage your backups, run `docker exec -it %NAME_OF_YOUR_CONTAINER% bash` with a running container and use the `restic` command (see https://restic.readthedocs.io/en/stable/manual.html) :
-- In case of a problem with the repository use `restic check`, `restic prune` or `restic rebuild-index`.
+- In case of a problem with the repository use `restic check`, `restic prune` or `restic repair index`.
 - To reduce the size of the repository use `restic forget --prune`.
 - To restore some backup use `restic restore`.
 
+To run a single backup immediately (e.g. for testing), start the container with the command `/bin/docker-backup.sh run-once`.
 
 # Examples
-## Backup a directory, a volume or a database to a local repo (docker run on a single host)
-1. Run the backup script container : `docker run -v /home/backup:/restic_repo -e "RESTIC_REPOSITORY=/restic_repo" -v /home/backup/password:/restic_pass -e "RESTIC_PASSWORD=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro napnap75/rpi-docker-backup:latest`
+## Backup a directory or a database to a local repo (docker run on a single host)
+1. Run the backup script container : `docker run -v /home/backup:/restic_repo -e "RESTIC_REPOSITORY=/restic_repo" -v /home/backup/password:/restic_pass -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro rpi-docker-backup`
 2. Run a Transmission container and tell the backup script to backup its home directory : `docker run -v /home/transmission:/home -v /home/media:/media --label "napnap75.backup.dirs=/home/transmission" napnap75/rpi-transmission:latest`
-3. Same with a volume : `docker run -v transmission_home:/home -v /home/media:/media --label "napnap75.backup.volumes=transmission_home" napnap75/rpi-transmission:latest`
-4. Run a MariaDB container and tell the backup script to backup the mysql database : `docker run -e "MYSQL_ROOT_PASSWORD=my-secret-pw" --label "napnap75.backup.databases=mysql" -d mariadb`
+3. Run a MariaDB container and tell the backup script to backup the mysql database : `docker run -e "MYSQL_ROOT_PASSWORD=my-secret-pw" --label "napnap75.backup.databases=mysql" -d mariadb:10.11`
 
-## Backup a volume to a sftp repo (docker stack on a swarm)
-This stack file will run one backup instance on each node of the swarm and backup the configuration volume of the portainer container.
+## Backup a directory to a sftp repo (docker stack on a swarm)
+This stack file will run one backup instance on each node of the swarm and backup the data directory of the portainer container. The image `rpi-docker-backup` must be available on each node.
 ```
 version: "3.1"
 services :
   portainer:
-    image: portainer/portainer:linux-arm
+    image: portainer/portainer-ce:latest
     ports:
       - 9000:9000
     volumes:
-      - portainer_data:/data
+      - /home/portainer:/data
       - /var/run/docker.sock:/var/run/docker.sock
     labels:
-      - "napnap75.backup.volumes=portainer_data"
+      - "napnap75.backup.dirs=/home/portainer"
     deploy:
       placement:
         constraints: [node.role == manager]
   docker-backup:
-    image: napnap75/rpi-docker-backup:latest
+    image: rpi-docker-backup
     volumes:
       - /:/root_fs:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -87,7 +102,7 @@ services :
       - SFTP_HOST=myhost.com
       - SFTP_PORT=22
       - SFTP_KEY=/run/secrets/private.key
-      - RESTIC_PASSWORD=/run/secrets/restic.password
+      - RESTIC_PASSWORD_FILE=/run/secrets/restic.password
       - RESTIC_REPOSITORY=sftp:myuser@myhost.com:restic
       - SLACK_URL=https://hooks.slack.com/services/ABCDE/FGHIJ/KLMNOPQRSTUVWXYZ
       - INFLUXDB_URL=http://192.168.1.1:8086/write?db=supervision
@@ -101,6 +116,4 @@ secrets:
     external: true
   restic.password:
     external: true
-volumes:
-  portainer_data:
 ```

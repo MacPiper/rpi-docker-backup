@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  IMAGE: rpi-docker-backup:ci
+  NET: backup-ci
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t "$IMAGE" .
+
+      - name: Show restic version
+        run: docker run --rm "$IMAGE" restic version
+
+      - name: Prepare tests
+        run: |
+          echo "1234567890" > restic_pass
+          mkdir -p backup restic_repo
+          echo "test" > backup/file
+          docker network create "$NET"
+
+      - name: Test local repository
+        run: |
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            --name docker-backup-local --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once
+          docker run --rm \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            "$IMAGE" restic snapshots --json \
+            | jq -e --arg p "/root_fs$PWD/backup" 'any(.[].paths[]; . == $p)'
+
+      - name: Test InfluxDB notification
+        run: |
+          docker run -d --network "$NET" -p 8086:8086 --name influxdb influxdb:1.8
+          for i in $(seq 60); do curl -sf http://localhost:8086/ping && break; sleep 1; done
+          curl -sf -XPOST http://localhost:8086/query --data-urlencode "q=CREATE DATABASE supervision"
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            --name docker-backup-influxdb --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            -e "INFLUXDB_URL=http://influxdb:8086/write?db=supervision" \
+            "$IMAGE" /bin/docker-backup.sh run-once
+          curl -sf -G http://localhost:8086/query --data-urlencode "db=supervision" \
+            --data-urlencode "q=SELECT * FROM backups" | tee influx.json
+          jq -e '.results[0].series[0].name == "backups"' influx.json
+
+      - name: Test database backup
+        run: |
+          docker run -d --network "$NET" --name mariadb -e "MYSQL_ROOT_PASSWORD=my-secret-pw" \
+            --label "napnap75.backup.databases=mysql" mariadb:10.11
+          # wait until the temporary init server is gone and the final server accepts the root password
+          for i in $(seq 90); do
+            docker logs mariadb 2>&1 | grep -q "init process done" \
+              && docker exec mariadb mysql -uroot -pmy-secret-pw -e "SELECT 1" >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            --name docker-backup-database \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once
+          docker run --rm \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            "$IMAGE" restic snapshots --json \
+            | jq -e 'any(.[].paths[]; endswith("mysql.sql.gz"))'
+
+      - name: Test SFTP repository
+        run: |
+          ssh-keygen -q -t ed25519 -N "" -f id_sftp
+          docker run -d --network "$NET" --name sftp-test-server \
+            -v "$PWD/id_sftp.pub:/home/foo/.ssh/keys/id_sftp.pub:ro" \
+            atmoz/sftp foo::1001::upload
+          sleep 5
+          docker run --rm --network "$NET" \
+            -e "RESTIC_REPOSITORY=sftp:foo@sftp-test-server:/upload/restic" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -v "$PWD/id_sftp:/root/private-key:ro" -e "SFTP_KEY=/root/private-key" \
+            -e "SFTP_HOST=sftp-test-server" -e "SFTP_PORT=22" \
+            --name docker-backup-sftp --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once
+          docker exec sftp-test-server ls /home/foo/upload/restic/snapshots | grep .
+
+      - name: Clean up
+        if: always()
+        run: |
+          docker rm -f influxdb mariadb sftp-test-server || true
+          docker network rm "$NET" || true
