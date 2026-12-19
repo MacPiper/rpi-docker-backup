@@ -229,8 +229,15 @@ if [ $check_ok == 0 ] ; then
 		echo "[INFO] Starting backup immediatly"
 		run_backup $HOSTNAME
 	else
-		# Run everyday at $start_time
-		start_time=$(($RANDOM % 7)):$(($RANDOM % 60))
+		# Run everyday at $BACKUP_TIME (HH:MM), or at a random time between 0:00 and 7:00 if not set
+		if [[ "$BACKUP_TIME" =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ ]] ; then
+			start_time=$BACKUP_TIME
+		else
+			if [[ "$BACKUP_TIME" != "" ]] ; then
+				echo "[WARNING] Invalid BACKUP_TIME '$BACKUP_TIME' (expected HH:MM), using a random time instead"
+			fi
+			start_time=$(printf "%02d:%02d" $(($RANDOM % 7)) $(($RANDOM % 60)))
+		fi
 		echo "[INFO] Backup will start at $start_time every day"
 		while true ; do
 			sleep_until $start_time

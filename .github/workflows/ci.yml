@@ -62,6 +62,40 @@ jobs:
           [ "$(docker inspect -f '{{.State.Running}}' app.with.dots)" == "true" ]
           docker rm -f app.with.dots
 
+      - name: Test scheduled backup with BACKUP_TIME
+        run: |
+          # start time one minute from now in the container's time zone
+          # (avoid the last seconds of a minute, the start time could pass before the script schedules it)
+          [ "$(date +%-S)" -gt 50 ] && sleep 10
+          start=$(TZ=Europe/Berlin date -d "+1 min" +%H:%M)
+          echo "BACKUP_TIME=$start"
+          docker run -d --name docker-backup-scheduled \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -e "TZ=Europe/Berlin" -e "BACKUP_TIME=$start" \
+            --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE"
+          ok=false
+          for i in $(seq 150); do
+            docker logs docker-backup-scheduled 2>&1 | grep -q "Remove old snapshots" && ok=true && break
+            sleep 1
+          done
+          docker logs docker-backup-scheduled
+          docker rm -f docker-backup-scheduled
+          $ok
+
+      - name: Test invalid BACKUP_TIME falls back to a random time
+        run: |
+          docker run -d --name docker-backup-invalid -e NO_CHECK=true -e "BACKUP_TIME=25:99" \
+            -e "RESTIC_REPOSITORY=/restic_repo" -e "RESTIC_PASSWORD=x" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro "$IMAGE"
+          sleep 3
+          docker logs docker-backup-invalid 2>&1 | tee invalid.log
+          docker rm -f docker-backup-invalid
+          grep -F "[WARNING] Invalid BACKUP_TIME '25:99'" invalid.log
+          grep -E "\[INFO\] Backup will start at 0[0-6]:[0-5][0-9] every day" invalid.log
+
       - name: Test missing Docker socket
         run: |
           set +e
@@ -133,5 +167,5 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          docker rm -f app.with.dots influxdb mariadb sftp-test-server || true
+          docker rm -f app.with.dots docker-backup-scheduled docker-backup-invalid influxdb mariadb sftp-test-server || true
           docker network rm "$NET" || true

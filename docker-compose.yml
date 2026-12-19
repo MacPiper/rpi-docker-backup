@@ -14,4 +14,5 @@ services:
       - RESTIC_PASSWORD=${RESTIC_PASSWORD}
       - SFTP_HOST=${SFTP_HOST}
       - SFTP_KEY=${SFTP_KEY}
+      - BACKUP_TIME=${BACKUP_TIME:-}
       - TZ=Europe/Berlin

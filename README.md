@@ -9,7 +9,7 @@ This image is based on the official [Alpine Linux image](https://hub.docker.com/
 This image contains :
 - [Restic](https://restic.net/) (installed from the Alpine package repository).
 
-This image runs a backup every night (at a random time between midnight and 7 AM, chosen at container start) on all the containers running on the host. For each container, the script will backup the following parts (depending on the container labels) :
+This image runs a backup every day (at the time set in `BACKUP_TIME`, or at a random time between midnight and 7 AM chosen at container start) on all the containers running on the host. For each container, the script will backup the following parts (depending on the container labels) :
 - The directories specified by the label `napnap75.backup.dirs`
 - The databases specified by the label `napnap75.backup.databases` (must be a MySQL/MariaDB database)
 - *Planned, not implemented yet:* the volumes specified by the label `napnap75.backup.volumes`
@@ -49,6 +49,7 @@ Note : the SSH host key of the remote host is not verified (`StrictHostKeyChecki
 6. Set the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` variables to your access and secret key (these values could be the absolute path of a file inside the container containing the secret, especially to use with Docker secrets).
 
 ## Optional settings
+- `BACKUP_TIME` : daily start time of the backup in the format `HH:MM` (in the time zone `TZ`), e.g. `BACKUP_TIME=02:30`. If not set (or invalid), a random time between 0:00 and 7:00 is chosen at container start (useful if several hosts backup to the same repository).
 - `TZ` : time zone used for the backup schedule and the log output, e.g. `TZ=Europe/Berlin`.
 - `NO_CHECK=true` : skip the `restic check` of the repository at container start.
 
