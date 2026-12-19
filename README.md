@@ -56,7 +56,7 @@ Note : the SSH host key of the remote host is not verified (`StrictHostKeyChecki
 # Usage (telling what to backup)
 On your other containers (because the Docker socket is mounted on the backup container, the script will be able to read it directly), add the following labels to tell what to backup. Multiple values are separated by **spaces** (so paths and names must not contain spaces) :
 - `napnap75.backup.dirs=%DIRECTORY_ON_THE_HOST% %ANOTHER_DIRECTORY%` to backup directories from the Docker host
-- `napnap75.backup.databases=%DATABASE_NAME% %ANOTHER_DATABASE%` to backup MySQL/MariaDB databases (the environment variable `MYSQL_ROOT_PASSWORD` must be set with the root password on localhost or the root user must have no password on localhost; `MARIADB_ROOT_PASSWORD` is not supported yet; the container must provide `bash` and `mysqldump`, which MariaDB 11+ images no longer do)
+- `napnap75.backup.databases=%DATABASE_NAME% %ANOTHER_DATABASE%` to backup MySQL/MariaDB databases. The dump runs inside the database container as `root` with `mariadb-dump` (or `mysqldump` if not available), the root password is taken from the container's environment variables `MARIADB_ROOT_PASSWORD`, `MYSQL_ROOT_PASSWORD` or their `_FILE` variants (as used by the official images), otherwise root must have no password on localhost. The dump is stored as `/%CONTAINER_NAME%—%DATABASE_NAME%.sql.gz` in the snapshot. Tested with MariaDB 10.11, LTS and latest and MySQL 8.4 and latest.
 - `napnap75.backup.volumes=%VOLUME_NAME% %ANOTHER_VOLUME%` to backup Docker volumes (local driver). For a container started by Docker Compose, the volume name as written in the compose file is enough (the compose project prefix, e.g. `myproject_data` for `data`, is added automatically if needed). The data is backed up from the volume's directory on the host (e.g. `/root_fs/var/lib/docker/volumes/%VOLUME_NAME%/_data` in the snapshot).
 
 # Usage (additional functionalities)
@@ -70,6 +70,7 @@ If you want to troubleshoot or manage your backups, run `docker exec -it %NAME_O
 - In case of a problem with the repository use `restic check`, `restic prune` or `restic repair index`.
 - To reduce the size of the repository use `restic forget --prune`.
 - To restore some backup use `restic restore`.
+- To restore a database dump (on the host) : `docker exec %NAME_OF_YOUR_CONTAINER% restic dump latest "/%CONTAINER_NAME%—%DATABASE_NAME%.sql.gz" | gunzip | docker exec -i %CONTAINER_NAME% sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD"'` (use `mysql` and `$MYSQL_ROOT_PASSWORD` for MySQL; dumps of MySQL servers with GTIDs enabled can only be restored into a server without GTID history).
 
 To run a single backup immediately (e.g. for testing), start the container with the command `/bin/docker-backup.sh run-once`.
 
@@ -78,7 +79,7 @@ To run a single backup immediately (e.g. for testing), start the container with 
 1. Run the backup script container : `docker run -d -v /home/backup/repo:/restic_repo -e "RESTIC_REPOSITORY=/restic_repo" -v /home/backup/password:/restic_pass -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro rpi-docker-backup`
 2. Run a Transmission container and tell the backup script to backup its home directory : `docker run -d -v /home/transmission:/config --label "napnap75.backup.dirs=/home/transmission" lscr.io/linuxserver/transmission:latest`
 3. Same with a volume : `docker run -d -v transmission_config:/config --label "napnap75.backup.volumes=transmission_config" lscr.io/linuxserver/transmission:latest`
-4. Run a MariaDB container and tell the backup script to backup the mysql database : `docker run -e "MYSQL_ROOT_PASSWORD=my-secret-pw" --label "napnap75.backup.databases=mysql" -d mariadb:10.11`
+4. Run a MariaDB container and tell the backup script to backup the database `mydb` : `docker run -d -e "MARIADB_ROOT_PASSWORD=my-secret-pw" -e "MARIADB_DATABASE=mydb" --label "napnap75.backup.databases=mydb" mariadb:lts`
 
 ## Backup a directory to a sftp repo (docker compose)
 This compose file runs the backup container and an example application whose data directory is backed up. The restic password and the SSH key are passed as Compose secrets (files on the host).

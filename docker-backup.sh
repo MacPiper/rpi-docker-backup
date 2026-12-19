@@ -108,6 +108,45 @@ function control_container {
 	echo "[INFO] "$2"(p)ing container" $1
 }
 
+# Split the multiplexed output of a Docker exec without TTY (frames with an 8 byte header:
+# stream type, 3 zero bytes, payload size as 32 bit big endian) into stdout and stderr
+function docker_demux {
+	local header size
+	while true ; do
+		header=($(dd bs=8 count=1 iflag=fullblock 2>/dev/null | od -An -tu1))
+		[ ${#header[@]} -eq 8 ] || return 0
+		size=$(( (${header[4]} << 24) | (${header[5]} << 16) | (${header[6]} << 8) | ${header[7]} ))
+		[ $size -gt 0 ] || continue
+		if [ ${header[0]} -eq 2 ] ; then
+			dd bs=$size count=1 iflag=fullblock 2>/dev/null >&2
+		else
+			dd bs=$size count=1 iflag=fullblock 2>/dev/null
+		fi
+	done
+}
+
+# Dump a MySQL/MariaDB database inside its container to stdout (errors to stderr)
+# The root password is taken from the container's environment (MARIADB_ROOT_PASSWORD, MYSQL_ROOT_PASSWORD
+# or the *_FILE variants) inside the container, mariadb-dump is used if available, mysqldump otherwise.
+# database_dump_exec CONTAINER_ID DATABASE prints the id of the exec to run with exec_output
+DUMP_SCRIPT='pw="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"
+pwfile="${MARIADB_ROOT_PASSWORD_FILE:-$MYSQL_ROOT_PASSWORD_FILE}"
+if [ -z "$pw" ] && [ -n "$pwfile" ] && [ -r "$pwfile" ] ; then pw=$(cat "$pwfile") ; fi
+if [ -n "$pw" ] ; then export MYSQL_PWD="$pw" ; fi
+if command -v mariadb-dump > /dev/null 2>&1 ; then dump=mariadb-dump ; else dump=mysqldump ; fi
+exec $dump -uroot --databases "$1"'
+function database_dump_exec {
+	local request
+	request=$(jq -nc --arg script "$DUMP_SCRIPT" --arg db "$2" \
+		'{AttachStdout:true, AttachStderr:true, Tty:false, Cmd:["sh", "-c", $script, "sh", $db]}')
+	docker_api POST /containers/$1/exec -H "Content-Type: application/json" -d "$request" | jq -r '.Id // empty'
+}
+
+# Run an exec and write its stdout to stdout and its stderr to stderr ; exec_output EXEC_ID
+function exec_output {
+	docker_api POST /exec/$1/start -H "Content-Type: application/json" -d '{"Detach":false,"Tty":false}' | docker_demux
+}
+
 # Print the mountpoint on the host of a volume, given by its name or by its name inside a compose project
 # volume_mountpoint NAME [COMPOSE_PROJECT]
 function volume_mountpoint {
@@ -172,33 +211,27 @@ function run_backup {
 		fi
 
 		# Backup the databases labelled with "napnap75.backup.databases"
-		if $(echo $container | jq ".Labels | has(\"napnap75.backup.databases\")") ; then
-			container_id=$(echo $container_id | sed "s/\"//g")
-			database_password=$(docker_api GET /containers/$container_id/json | jq -r ".Config.Env[] | match(\"MYSQL_ROOT_PASSWORD=(.*)\") | .captures[0].string")
-			for database_name in $(echo $container | jq -r ".Labels | .[\"napnap75.backup.databases\"]") ; do
-				echo "[INFO] Backing up database" $database_name "for container" $container_name
-				if [[ "$database_password" != "" ]] ; then
-					exec_id=$(docker_api POST /containers/$container_id/exec -H "Content-Type: application/json" -d '{"AttachStdout":true,"AttachStderr":true,"Tty":true,"Cmd":["/bin/bash", "-c", "mysqldump -p'$database_password' --databases '$database_name'"]}' | jq ".Id" | sed "s/\"//g")
-				else
-					exec_id=$(docker_api POST /containers/$container_id/exec -H "Content-Type: application/json" -d '{"AttachStdout":true,"AttachStderr":true,"Tty":true,"Cmd":["/bin/bash", "-c", "mysqldump --databases '$database_name'"]}' | jq ".Id" | sed "s/\"//g")
-				fi
-				docker_api POST /exec/$exec_id/start -H "Content-Type: application/json" -d '{"Detach":false,"Tty":false}' | gzip > /tmp/database_backup.gz
-				exit_code=$(docker_api GET /exec/$exec_id/json | jq ".ExitCode")
-				if [ $exit_code -ne 0 ]; then
-					echo "[ERROR] Unable to backup database $database_name from container $container_name"
-					cat /tmp/database_backup.gz | gzip -d
+		databases=$(echo $container | jq -r '.Labels["napnap75.backup.databases"] // empty')
+		container_id=$(echo $container_id | sed "s/\"//g")
+		for database_name in $databases ; do
+			echo "[INFO] Backing up database" $database_name "for container" $container_name
+			exec_id=$(database_dump_exec $container_id $database_name)
+			exec_output $exec_id 2> /tmp/database_backup.err | gzip > /tmp/database_backup.gz
+			exit_code=$(docker_api GET /exec/$exec_id/json | jq -r '.ExitCode // empty')
+			if [[ "$exit_code" != "0" ]]; then
+				echo "[ERROR] Unable to backup database $database_name from container $container_name (exit code $exit_code)"
+				cat /tmp/database_backup.err
+				((++count_failure))
+			else
+				backup_file /tmp/database_backup.gz ${container_name}—${database_name}.sql.gz $1
+				if [ $? -ne 0 ]; then
 					((++count_failure))
 				else
-					backup_file /tmp/database_backup.gz ${container_name}—${database_name}.sql.gz $1
-					if [ $? -ne 0 ]; then
-						((++count_failure))
-					else
-						((++count_success))
-					fi
+					((++count_success))
 				fi
-				rm /tmp/database_backup.gz
-			done
-		fi
+			fi
+			rm -f /tmp/database_backup.gz /tmp/database_backup.err
+		done
 	done
 
 	if [[ "$SLACK_URL" != "" ]] ; then

@@ -60,7 +60,7 @@ jobs:
           echo "events: $events"
           [[ "$events" == *stop*start* ]]
           [ "$(docker inspect -f '{{.State.Running}}' app.with.dots)" == "true" ]
-          docker rm -f app.with.dots
+          docker rm -fv app.with.dots
 
       - name: Test waiting for a locked repository
         run: |
@@ -76,7 +76,7 @@ jobs:
             --label "napnap75.backup.dirs=$PWD/backup" \
             -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
             "$IMAGE" /bin/docker-backup.sh run-once | tee locked.log
-          docker rm -f lock-holder
+          docker rm -fv lock-holder
           grep -F "[INFO] Repository locked, waiting" locked.log
           grep -E "^snapshot [0-9a-f]+ saved" locked.log
 
@@ -109,7 +109,7 @@ jobs:
             echo "$mp: $content"
             [ "$content" == "${v#*:}" ]
           done
-          docker rm -f app-plain-vol app-compose-vol
+          docker rm -fv app-plain-vol app-compose-vol
           docker volume rm ci-plain-vol ciproj_data
 
       - name: Test scheduled backup with BACKUP_TIME
@@ -133,7 +133,7 @@ jobs:
             sleep 1
           done
           docker logs docker-backup-scheduled
-          docker rm -f docker-backup-scheduled
+          docker rm -fv docker-backup-scheduled
           $ok
 
       - name: Test invalid BACKUP_TIME falls back to a random time
@@ -143,7 +143,7 @@ jobs:
             -v /var/run/docker.sock:/var/run/docker.sock:ro "$IMAGE"
           sleep 3
           docker logs docker-backup-invalid 2>&1 | tee invalid.log
-          docker rm -f docker-backup-invalid
+          docker rm -fv docker-backup-invalid
           grep -F "[WARNING] Invalid BACKUP_TIME '25:99'" invalid.log
           grep -E "\[INFO\] Backup will start at 0[0-6]:[0-5][0-9] every day" invalid.log
 
@@ -173,30 +173,54 @@ jobs:
           curl -sf -G http://localhost:8086/query --data-urlencode "db=supervision" \
             --data-urlencode "q=SELECT * FROM backups" | tee influx.json
           jq -e '.results[0].series[0].name == "backups"' influx.json
-          docker rm -f influxdb
+          docker rm -fv influxdb
 
-      - name: Test database backup
+      - name: Test database backups (MariaDB / MySQL versions)
         run: |
-          docker run -d --network "$NET" --name mariadb -e "MYSQL_ROOT_PASSWORD=my-secret-pw" \
-            --label "napnap75.backup.databases=mysql" mariadb:10.11
-          # wait until the temporary init server is gone and the final server accepts the root password
-          for i in $(seq 90); do
-            docker logs mariadb 2>&1 | grep -q "init process done" \
-              && docker exec mariadb mysql -uroot -pmy-secret-pw -e "SELECT 1" >/dev/null 2>&1 && break
-            sleep 1
+          pw='Sec ret!pw$1"x'
+          printf '%s' "$pw" > dbpass
+          # sql client inside the database container (mariadb or mysql), password from MYSQL_PWD
+          sql() { docker exec -i -e "MYSQL_PWD=$pw" db-test sh -c 'c=$(command -v mariadb || command -v mysql); exec $c -uroot "$@"' sh "$@"; }
+          for case in "mariadb:10.11 MYSQL_ROOT_PASSWORD" "mariadb:lts MARIADB_ROOT_PASSWORD" \
+                      "mariadb:latest MARIADB_ROOT_PASSWORD_FILE" "mysql:8.4 MYSQL_ROOT_PASSWORD" \
+                      "mysql:latest MYSQL_ROOT_PASSWORD_FILE" ; do
+            set -- $case ; image=$1 ; var=$2
+            echo "::group::$image with $var"
+            if [[ "$var" == *_FILE ]] ; then
+              envargs=(-e "$var=/run/dbpass" -v "$PWD/dbpass:/run/dbpass:ro")
+            else
+              envargs=(-e "$var=$pw")
+            fi
+            docker run -d --name db-test "${envargs[@]}" --label "napnap75.backup.databases=citest" "$image"
+            # wait until the temporary init server is gone and the final server accepts the root password
+            for i in $(seq 120); do
+              docker logs db-test 2>&1 | grep -q "init process done" && sql -e "SELECT 1" >/dev/null 2>&1 && break
+              sleep 1
+            done
+            sql -e "CREATE DATABASE citest; CREATE TABLE citest.t (v TEXT); INSERT INTO citest.t VALUES ('first line\nsecond line äöü');"
+            docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+              "$IMAGE" /bin/docker-backup.sh run-once | tee database.log
+            ! grep -F "[ERROR]" database.log
+            # get the dump back from the repository: valid gzip, no TTY line endings, restorable
+            docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              "$IMAGE" restic dump --path "/db-test—citest.sql.gz" latest "/db-test—citest.sql.gz" > dump.sql.gz
+            gunzip -c dump.sql.gz > dump.sql
+            head -3 dump.sql
+            [ "$(grep -c $'\r' dump.sql)" -eq 0 ]
+            grep -q "CREATE DATABASE" dump.sql
+            sql -e "DROP DATABASE citest"
+            # MySQL dumps with GTIDs (default in newer MySQL) can only be restored into a server without GTID history
+            [[ "$image" == mysql:* ]] && sql -e "RESET BINARY LOGS AND GTIDS"
+            sql < dump.sql
+            [ "$(sql -N -e "SELECT v FROM citest.t")" == 'first line\nsecond line äöü' ]
+            docker rm -fv db-test
+            echo "::endgroup::"
           done
-          docker run --rm --network "$NET" \
-            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
-            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
-            --name docker-backup-database \
-            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
-            "$IMAGE" /bin/docker-backup.sh run-once
-          docker run --rm \
-            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
-            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
-            "$IMAGE" restic snapshots --json \
-            | jq -e 'any(.[].paths[]; endswith("mysql.sql.gz"))'
-          docker rm -f mariadb
 
       - name: Test SFTP repository
         run: |
@@ -218,6 +242,6 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          docker rm -f lock-holder app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb mariadb sftp-test-server || true
+          docker rm -fv lock-holder app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb db-test sftp-test-server || true
           docker network rm "$NET" || true
           docker volume rm ci-plain-vol ciproj_data || true
