@@ -191,15 +191,16 @@ jobs:
           docker run --rm --network "$NET" \
             -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
             -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
-            --label "napnap75.backup.dirs=$PWD/graphite-data" -e "GRAPHITE_HOST=graphite" \
+            --label "napnap75.backup.dirs=$PWD/graphite-data" -e "CARBON_SERVER=graphite" \
             -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
             "$IMAGE" /bin/docker-backup.sh run-once | tee graphite-run.log
           grep -E "\[INFO\] Backup finished: 1 succeeded, 0 failed, [0-9]+ bytes added in [0-9]+s" graphite-run.log
           if grep -F "[WARNING]" graphite-run.log; then exit 1; fi
-          # wrong password: error_code is sent (explicit port)
+          # wrong password: error_code is sent (server and port from an env file)
+          printf 'CARBON_SERVER=graphite\nCARBON_PORT=2003\n' > graphite.env
           docker run --rm --network "$NET" \
             -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" -e "RESTIC_PASSWORD=wrong" \
-            -e "GRAPHITE_HOST=graphite:2003" \
+            --env-file graphite.env \
             -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
             "$IMAGE" /bin/docker-backup.sh run-once || true
           # last value of a metric (backup.<any host>.<name>), polled until graphite has it

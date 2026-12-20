@@ -9,11 +9,14 @@ services:
       - /:/root_fs:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /etc/localtime:/etc/localtime:ro
+    # optional: CARBON_SERVER and CARBON_PORT for Graphite metrics
+    env_file:
+      - path: graphite.env
+        required: false
     environment:
       - RESTIC_REPOSITORY=${RESTIC_REPOSITORY}
       - RESTIC_PASSWORD=${RESTIC_PASSWORD}
       - SFTP_HOST=${SFTP_HOST}
       - SFTP_KEY=${SFTP_KEY}
       - BACKUP_TIME=${BACKUP_TIME:-}
-      - GRAPHITE_HOST=${GRAPHITE_HOST:-}
       - TZ=Europe/Berlin

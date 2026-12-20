@@ -25,12 +25,11 @@ function notify_influxdb {
 	curl -s -X POST --data-binary "backups,host=$HOSTNAME $1" "$INFLUXDB_URL"
 }
 
-# Send metrics to Graphite (GRAPHITE_HOST=host[:port], plaintext protocol, default port 2003)
+# Send metrics to Graphite (carbon at CARBON_SERVER:CARBON_PORT, plaintext protocol over TCP, default port 2003)
 # as backup.<hostname>.<name> ; notify_graphite NAME=VALUE...
 function notify_graphite {
-	[[ "$GRAPHITE_HOST" != "" ]] || return 0
-	local host=${GRAPHITE_HOST%:*} port=2003 now prefix metric
-	if [[ "$GRAPHITE_HOST" == *:* ]] ; then port=${GRAPHITE_HOST##*:} ; fi
+	[[ "$CARBON_SERVER" != "" ]] || return 0
+	local host=$CARBON_SERVER port=${CARBON_PORT:-2003} now prefix metric
 	now=$(date +%s)
 	prefix="backup.${HOSTNAME//[^A-Za-z0-9_-]/_}"
 	for metric in "$@" ; do
