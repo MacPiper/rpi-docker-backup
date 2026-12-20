@@ -173,7 +173,48 @@ jobs:
           curl -sf -G http://localhost:8086/query --data-urlencode "db=supervision" \
             --data-urlencode "q=SELECT * FROM backups" | tee influx.json
           jq -e '.results[0].series[0].name == "backups"' influx.json
+          jq -e '.results[0].series[0] | .columns as $c | .values[-1] as $v
+            | $v[$c | index("success")] == 1 and $v[$c | index("failure")] == 0
+              and ($v[$c | index("duration")] >= 0) and ($v[$c | index("added_bytes")] >= 0)' influx.json
           docker rm -fv influxdb
+
+      - name: Test Graphite metrics
+        run: |
+          docker run -d --network "$NET" -p 8081:80 --name graphite graphiteapp/graphite-statsd
+          # wait until carbon accepts connections
+          for i in $(seq 90); do
+            docker run --rm --network "$NET" "$IMAGE" timeout 2 bash -c 'echo > /dev/tcp/graphite/2003' 2>/dev/null && break
+            sleep 2
+          done
+          # new random data, so that the snapshot adds a known minimum amount of data
+          mkdir -p graphite-data && head -c 200000 /dev/urandom > graphite-data/random
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            --label "napnap75.backup.dirs=$PWD/graphite-data" -e "GRAPHITE_HOST=graphite" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once | tee graphite-run.log
+          grep -E "\[INFO\] Backup finished: 1 succeeded, 0 failed, [0-9]+ bytes added in [0-9]+s" graphite-run.log
+          if grep -F "[WARNING]" graphite-run.log; then exit 1; fi
+          # wrong password: error_code is sent (explicit port)
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" -e "RESTIC_PASSWORD=wrong" \
+            -e "GRAPHITE_HOST=graphite:2003" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once || true
+          # last value of a metric (backup.<any host>.<name>), polled until graphite has it
+          last() {
+            curl -sf "http://localhost:8081/render?target=backup.*.$1&from=-30min&format=json" \
+              | jq -r '[(.[0].datapoints // [])[] | select(.[0] != null) | .[0]] | last // empty'
+          }
+          for i in $(seq 30); do [ -n "$(last error_code)" ] && break; sleep 2; done
+          for m in success failure duration added_bytes error_code; do echo "$m=$(last $m)"; done
+          awk -v s="$(last success)" 'BEGIN { exit !(s == 1) }'
+          awk -v f="$(last failure)" 'BEGIN { exit !(f != "" && f == 0) }'
+          awk -v d="$(last duration)" 'BEGIN { exit !(d >= 0) }'
+          awk -v b="$(last added_bytes)" 'BEGIN { exit !(b >= 200000) }'
+          awk -v e="$(last error_code)" 'BEGIN { exit !(e > 0) }'
+          docker rm -fv graphite
 
       - name: Test database backups (MariaDB / MySQL versions)
         run: |
@@ -324,6 +365,6 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          docker rm -fv lock-holder app-multi slack-mock s3-test-server app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb db-test sftp-test-server || true
+          docker rm -fv lock-holder app-multi slack-mock s3-test-server app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb graphite db-test sftp-test-server || true
           docker network rm "$NET" || true
           docker volume rm ci-plain-vol ciproj_data || true

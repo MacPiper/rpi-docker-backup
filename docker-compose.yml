@@ -15,4 +15,5 @@ services:
       - SFTP_HOST=${SFTP_HOST}
       - SFTP_KEY=${SFTP_KEY}
       - BACKUP_TIME=${BACKUP_TIME:-}
+      - GRAPHITE_HOST=${GRAPHITE_HOST:-}
       - TZ=Europe/Berlin

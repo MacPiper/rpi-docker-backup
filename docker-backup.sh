@@ -10,6 +10,41 @@ function docker_api {
 	curl -s --unix-socket "$DOCKER_SOCKET" -X "$method" "$@" "http://localhost/v${DOCKER_API_VERSION}${path}"
 }
 
+# Send a message to Slack (SLACK_URL) ; notify_slack TEXT
+function notify_slack {
+	[[ "$SLACK_URL" != "" ]] || return 0
+	local payload
+	payload=$(jq -nc --arg text "$1" '{username: "rpi-docker-backup", icon_emoji: ":dvd:", text: $text}')
+	curl -s -X POST --data-urlencode "payload=$payload" "$SLACK_URL"
+}
+
+# Write a point of the measurement "backups" to InfluxDB 1.x (INFLUXDB_URL)
+# notify_influxdb FIELDS (line protocol, e.g. success=1,failure=0)
+function notify_influxdb {
+	[[ "$INFLUXDB_URL" != "" ]] || return 0
+	curl -s -X POST --data-binary "backups,host=$HOSTNAME $1" "$INFLUXDB_URL"
+}
+
+# Send metrics to Graphite (GRAPHITE_HOST=host[:port], plaintext protocol, default port 2003)
+# as backup.<hostname>.<name> ; notify_graphite NAME=VALUE...
+function notify_graphite {
+	[[ "$GRAPHITE_HOST" != "" ]] || return 0
+	local host=${GRAPHITE_HOST%:*} port=2003 now prefix metric
+	if [[ "$GRAPHITE_HOST" == *:* ]] ; then port=${GRAPHITE_HOST##*:} ; fi
+	now=$(date +%s)
+	prefix="backup.${HOSTNAME//[^A-Za-z0-9_-]/_}"
+	for metric in "$@" ; do
+		echo "$prefix.${metric%%=*} ${metric#*=} $now"
+	done | timeout 10 bash -c 'cat > "/dev/tcp/$0/$1"' "$host" "$port" \
+		|| echo "[WARNING] Unable to send the metrics to Graphite at $host:$port"
+}
+
+# Remember the id of the snapshot created by the last restic backup (from restic_check.log)
+SNAPSHOT_IDS=/tmp/snapshot_ids
+function record_snapshot {
+	grep -oE 'snapshot [0-9a-f]+ saved' restic_check.log | cut -d' ' -f2 >> $SNAPSHOT_IDS
+}
+
 # Sleep until the given time of the day (today or the next day)
 sleep_until() {
 	local now next slp
@@ -72,6 +107,7 @@ function backup_dir {
 				fi
 			else
 				cat restic_check.log
+				record_snapshot
 				return 0
 			fi
 		done
@@ -98,6 +134,7 @@ function backup_file {
 			fi
 		else
 			cat restic_check.log
+			record_snapshot
 			return 0
 		fi
 	done
@@ -165,6 +202,8 @@ function volume_mountpoint {
 function run_backup {
 	count_success=0
 	count_failure=0
+	start_seconds=$(date +%s)
+	: > $SNAPSHOT_IDS
 
 	# List all the containers
 	containers=$(docker_api GET /containers/json)
@@ -234,12 +273,18 @@ function run_backup {
 		done
 	done
 
-	if [[ "$SLACK_URL" != "" ]] ; then
-		curl -s -X POST --data-urlencode "payload={\"username\": \"rpi-docker-backup\", \"icon_emoji\": \":dvd:\", \"text\": \"Backup finished on host $HOSTNAME : $count_success succeeded, $count_failure failed\"}" $SLACK_URL
+	# Duration of the backups and amount of data added to the repository by the new snapshots
+	duration=$(($(date +%s) - $start_seconds))
+	added_bytes=0
+	if [ -s $SNAPSHOT_IDS ] ; then
+		added_bytes=$(restic snapshots --json $(cat $SNAPSHOT_IDS) | jq '[.[].summary.data_added // 0] | add // 0')
+		[[ "$added_bytes" =~ ^[0-9]+$ ]] || added_bytes=0
 	fi
-	if [[ "$INFLUXDB_URL" != "" ]] ; then
-		curl -s -X POST --data-binary "backups,host=$HOSTNAME success=$count_success,failure=$count_failure" $INFLUXDB_URL
-	fi
+	echo "[INFO] Backup finished: $count_success succeeded, $count_failure failed, $added_bytes bytes added in ${duration}s"
+
+	notify_slack "Backup finished on host $HOSTNAME : $count_success succeeded, $count_failure failed"
+	notify_influxdb "success=$count_success,failure=$count_failure,duration=$duration,added_bytes=$added_bytes"
+	notify_graphite success=$count_success failure=$count_failure duration=$duration added_bytes=$added_bytes
 
 	echo "Remove old snapshots"
 	restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75 --prune
@@ -310,11 +355,8 @@ if [ $check_ok == 0 ] ; then
 	fi
 else
 	echo "[ERROR] Unable to check the connection and the repository (error code $check_ok)"
-	if [[ "$SLACK_URL" != "" ]] ; then
-		curl -s -X POST --data-urlencode "payload={\"username\": \"rpi-docker-backup\", \"icon_emoji\": \":dvd:\", \"text\": \"Unable to connect to repository $RESTIC_REPOSITORY while trying to run the backup on host $HOSTNAME\"}" $SLACK_URL
-	fi
-	if [[ "$INFLUXDB_URL" != "" ]] ; then
-		curl -s -X POST --data-binary "backups,host=$HOSTNAME error_code=$check_ok" $INFLUXDB_URL
-	fi
+	notify_slack "Unable to connect to repository $RESTIC_REPOSITORY while trying to run the backup on host $HOSTNAME"
+	notify_influxdb "error_code=$check_ok"
+	notify_graphite error_code=$check_ok
 	exit 1
 fi
