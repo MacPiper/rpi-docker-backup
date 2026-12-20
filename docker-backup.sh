@@ -121,19 +121,19 @@ function backup_with_retry {
 	done
 }
 
-# Backup one directory of the host ; backup_dir DIRECTORY HOSTNAME
+# Backup one directory of the host ; backup_dir DIRECTORY HOSTNAME TAGS (comma separated)
 function backup_dir {
 	# Check if the dir to backup is mounted as a subdirectory of /root_fs inside this container
 	if [ ! -d "/root_fs$1" ] ; then
 		echo "[ERROR] Directory $1 not found. Have you mounted the root fs from your host with the following option : '-v /:/root_fs:ro' ?"
 		return 1
 	fi
-	backup_with_retry "directory $1" "" backup --host "$2" "/root_fs$1"
+	backup_with_retry "directory $1" "" backup --host "$2" --tag "$3" "/root_fs$1"
 }
 
-# Backup one file under another name ; backup_file FILE NAME_IN_SNAPSHOT HOSTNAME
+# Backup one file under another name ; backup_file FILE NAME_IN_SNAPSHOT HOSTNAME TAGS (comma separated)
 function backup_file {
-	backup_with_retry "$2" "$1" backup --host "$3" --stdin --stdin-filename "$2"
+	backup_with_retry "$2" "$1" backup --host "$3" --tag "$4" --stdin --stdin-filename "$2"
 }
 
 # Stop or start a container ; control_container NAME stop|start
@@ -163,21 +163,32 @@ function docker_demux {
 	done
 }
 
-# Dump a MySQL/MariaDB database inside its container to stdout (errors to stderr)
+# Scripts run inside a MySQL/MariaDB container (with sh -c) to dump or restore a database as root.
 # The root password is taken from the container's environment (MARIADB_ROOT_PASSWORD, MYSQL_ROOT_PASSWORD
-# or the *_FILE variants) inside the container, mariadb-dump is used if available, mysqldump otherwise.
-# database_dump_exec CONTAINER_ID DATABASE prints the id of the exec to run with exec_output
-DUMP_SCRIPT='pw="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"
+# or the *_FILE variants), the MariaDB tools are used if available, the MySQL tools otherwise.
+DB_PASSWORD_SCRIPT='pw="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"
 pwfile="${MARIADB_ROOT_PASSWORD_FILE:-$MYSQL_ROOT_PASSWORD_FILE}"
 if [ -z "$pw" ] && [ -n "$pwfile" ] && [ -r "$pwfile" ] ; then pw=$(cat "$pwfile") ; fi
 if [ -n "$pw" ] ; then export MYSQL_PWD="$pw" ; fi
-if command -v mariadb-dump > /dev/null 2>&1 ; then dump=mariadb-dump ; else dump=mysqldump ; fi
-exec $dump -uroot --databases "$1"'
-function database_dump_exec {
+'
+# Dump the database $1 to stdout (MySQL: without GTIDs, so that the dump can be restored into any server)
+DUMP_SCRIPT="$DB_PASSWORD_SCRIPT"'if command -v mariadb-dump > /dev/null 2>&1 ; then dump=mariadb-dump ; else dump=mysqldump ; fi
+if $dump --help 2> /dev/null | grep -q -- "--set-gtid-purged" ; then gtid=--set-gtid-purged=OFF ; fi
+exec $dump -uroot $gtid --databases "$1"'
+# Run the SQL file $1 and delete it
+RESTORE_SCRIPT="$DB_PASSWORD_SCRIPT"'if command -v mariadb > /dev/null 2>&1 ; then cli=mariadb ; else cli=mysql ; fi
+$cli -uroot < "$1"
+rc=$?
+rm -f "$1"
+exit $rc'
+
+# Create an exec running a script with sh -c in a container and print its id (run it with exec_output)
+# create_exec CONTAINER SCRIPT [ARGUMENT]
+function create_exec {
 	local request
-	request=$(jq -nc --arg script "$DUMP_SCRIPT" --arg db "$2" \
-		'{AttachStdout:true, AttachStderr:true, Tty:false, Cmd:["sh", "-c", $script, "sh", $db]}')
-	docker_api POST /containers/$1/exec -H "Content-Type: application/json" -d "$request" | jq -r '.Id // empty'
+	request=$(jq -nc --arg script "$2" --arg arg "$3" \
+		'{AttachStdout:true, AttachStderr:true, Tty:false, Cmd:["sh", "-c", $script, "sh", $arg]}')
+	docker_api POST "/containers/$1/exec" -H "Content-Type: application/json" -d "$request" | jq -r '.Id // empty'
 }
 
 # Run an exec and write its stdout to stdout and its stderr to stderr ; exec_output EXEC_ID
@@ -185,18 +196,27 @@ function exec_output {
 	docker_api POST /exec/$1/start -H "Content-Type: application/json" -d '{"Detach":false,"Tty":false}' | docker_demux
 }
 
-# Print the mountpoint on the host of a volume, given by its name or by its name inside a compose project
-# volume_mountpoint NAME [COMPOSE_PROJECT]
-function volume_mountpoint {
-	local name mountpoint
+# Print the JSON description of a volume, given by its name or by its name inside a compose project
+# volume_info NAME [COMPOSE_PROJECT]
+function volume_info {
+	local name info
 	for name in "$1" ${2:+"${2}_$1"} ; do
-		mountpoint=$(docker_api GET "/volumes/$name" | jq -r '.Mountpoint // empty')
-		if [[ "$mountpoint" != "" ]] ; then
-			echo "$mountpoint"
+		info=$(docker_api GET "/volumes/$name")
+		if [[ "$(echo "$info" | jq -r '.Mountpoint // empty' 2> /dev/null)" != "" ]] ; then
+			echo "$info"
 			return 0
 		fi
 	done
 	return 1
+}
+
+# Run a backup command and count its result in count_success / count_failure ; count COMMAND...
+function count {
+	if "$@" ; then
+		((++count_success))
+	else
+		((++count_failure))
+	fi
 }
 
 # Find all the directories to backup and call backup_dir for each one
@@ -206,71 +226,74 @@ function run_backup {
 	start_seconds=$(date +%s)
 	: > $SNAPSHOT_IDS
 
+	# Backup the extra directories of the host which do not belong to a container (BACKUP_EXTRA_DIRS)
+	for dir_name in $BACKUP_EXTRA_DIRS ; do
+		echo "[INFO] Backing up extra dir $dir_name"
+		count backup_dir "$dir_name" "$1" "type=dir"
+	done
+
 	# List all the containers
 	containers=$(docker_api GET /containers/json)
-	for container_id in $(echo $containers | jq ".[].Id") ; do
-		container=$(echo $containers | jq -c ".[] | select(.Id==$container_id)")
+	for container_id in $(echo "$containers" | jq -r ".[].Id") ; do
+		container=$(echo "$containers" | jq -c --arg id "$container_id" '.[] | select(.Id == $id)')
 
 		# Get the name (without the leading slash)
-		container_name=$(echo $container | jq -r ".Names | .[0]" | sed 's#^/##')
+		container_name=$(echo "$container" | jq -r ".Names[0]" | sed 's#^/##')
 
-		# Backup the dirs labelled with "napnap75.backup.dirs" and the volumes labelled with "napnap75.backup.volumes"
-		dirs=$(echo $container | jq -r '.Labels["napnap75.backup.dirs"] // empty')
-		volumes=$(echo $container | jq -r '.Labels["napnap75.backup.volumes"] // empty')
-		project=$(echo $container | jq -r '.Labels["com.docker.compose.project"] // empty')
-		for volume_name in $volumes ; do
-			mountpoint=$(volume_mountpoint "$volume_name" "$project")
-			if [[ "$mountpoint" == "" ]] ; then
+		# The dirs labelled with "napnap75.backup.dirs" and the volumes labelled with "napnap75.backup.volumes",
+		# as entries "DIRECTORY|TAGS" (the tags identify the container and the volume, used by the restore commands)
+		entries=()
+		for dir_name in $(echo "$container" | jq -r '.Labels["napnap75.backup.dirs"] // empty') ; do
+			entries+=("$dir_name|container=$container_name,type=dir")
+		done
+		project=$(echo "$container" | jq -r '.Labels["com.docker.compose.project"] // empty')
+		for volume_name in $(echo "$container" | jq -r '.Labels["napnap75.backup.volumes"] // empty') ; do
+			volume=$(volume_info "$volume_name" "$project")
+			if [[ "$volume" == "" ]] ; then
 				echo "[ERROR] Volume $volume_name of container $container_name not found"
 				((++count_failure))
 			else
+				mountpoint=$(echo "$volume" | jq -r '.Mountpoint')
 				echo "[INFO] Volume $volume_name of container $container_name is stored in $mountpoint"
-				dirs="$dirs $mountpoint"
+				entries+=("$mountpoint|$(echo "$volume" | jq -r --arg c "$container_name" '(.Labels // {}) as $l
+					| "container=\($c),type=volume,volume=\(.Name)"
+					+ (if $l["com.docker.compose.project"] and $l["com.docker.compose.volume"]
+						then ",compose_project=\($l["com.docker.compose.project"]),compose_volume=\($l["com.docker.compose.volume"])"
+						else "" end)')")
 			fi
 		done
-		if [[ "${dirs// /}" != "" ]] ; then
+		if [ ${#entries[@]} -gt 0 ] ; then
 			# Stop the container (once for all its dirs and volumes) if labelled with "napnap75.backup.stopstart"
 			# (the label without a value or with any value other than false/no/0/off means yes)
-			stopstart=$(echo $container | jq -r '.Labels["napnap75.backup.stopstart"] as $v
+			stopstart=$(echo "$container" | jq -r '.Labels["napnap75.backup.stopstart"] as $v
 				| if $v == null or ($v | ascii_downcase | test("^(false|no|0|off)$")) then "false" else "true" end')
 			if [[ "$stopstart" == "true" ]] ; then
-				control_container $container_name stop
+				control_container "$container_name" stop
 			else
 				echo "[INFO] Not stopping container $container_name"
 			fi
-			for dir_name in $dirs ; do
-				echo "[INFO] Backing up dir" $dir_name "for container" $container_name
-				backup_dir $dir_name $1
-				if [ $? -ne 0 ]; then
-					((++count_failure))
-				else
-					((++count_success))
-				fi
+			for entry in "${entries[@]}" ; do
+				echo "[INFO] Backing up dir ${entry%%|*} for container $container_name"
+				count backup_dir "${entry%%|*}" "$1" "${entry#*|}"
 			done
 			if [[ "$stopstart" == "true" ]] ; then
-				control_container $container_name start
+				control_container "$container_name" start
 			fi
 		fi
 
 		# Backup the databases labelled with "napnap75.backup.databases"
-		databases=$(echo $container | jq -r '.Labels["napnap75.backup.databases"] // empty')
-		container_id=$(echo $container_id | sed "s/\"//g")
-		for database_name in $databases ; do
-			echo "[INFO] Backing up database" $database_name "for container" $container_name
-			exec_id=$(database_dump_exec $container_id $database_name)
-			exec_output $exec_id 2> /tmp/database_backup.err | gzip > /tmp/database_backup.gz
-			exit_code=$(docker_api GET /exec/$exec_id/json | jq -r '.ExitCode // empty')
+		for database_name in $(echo "$container" | jq -r '.Labels["napnap75.backup.databases"] // empty') ; do
+			echo "[INFO] Backing up database $database_name for container $container_name"
+			exec_id=$(create_exec "$container_id" "$DUMP_SCRIPT" "$database_name")
+			exec_output "$exec_id" 2> /tmp/database_backup.err | gzip > /tmp/database_backup.gz
+			exit_code=$(docker_api GET "/exec/$exec_id/json" | jq -r '.ExitCode // empty')
 			if [[ "$exit_code" != "0" ]]; then
 				echo "[ERROR] Unable to backup database $database_name from container $container_name (exit code $exit_code)"
 				cat /tmp/database_backup.err
 				((++count_failure))
 			else
-				backup_file /tmp/database_backup.gz ${container_name}—${database_name}.sql.gz $1
-				if [ $? -ne 0 ]; then
-					((++count_failure))
-				else
-					((++count_success))
-				fi
+				count backup_file /tmp/database_backup.gz "${container_name}—${database_name}.sql.gz" "$1" \
+					"container=$container_name,type=db,database=$database_name"
 			fi
 			rm -f /tmp/database_backup.gz /tmp/database_backup.err
 		done
@@ -293,6 +316,285 @@ function run_backup {
 	restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75 --prune
 }
 
+########## Restore commands (run with ./restore.sh, see the README) ##########
+
+function usage {
+	cat << 'EOF'
+Usage: docker-backup.sh [run-once]   run the backup every day (or once)
+       docker-backup.sh list [--host HOST|all]
+           latest snapshot of each directory, volume and database
+       docker-backup.sh restore-dir DIRECTORY [--in-place | --target DIRECTORY] [--snapshot ID] [--host HOST]
+           restore a directory to DIRECTORY-restore (default), another directory or its original place
+       docker-backup.sh restore-volume VOLUME [--target DIRECTORY] [--snapshot ID] [--host HOST]
+           restore a volume in place (created if missing) or its files to a directory
+       docker-backup.sh restore-db CONTAINER DATABASE [--from CONTAINER] [--target DIRECTORY] [--snapshot ID] [--host HOST]
+           restore a MySQL/MariaDB dump into the running container, or write the SQL file to a directory
+       docker-backup.sh browse [COMMAND...]
+           mount the repository at /mnt/restic and open a shell there (or run COMMAND)
+Directories are paths on the Docker host. Without --snapshot the latest snapshot of the host is used
+(--host: the Docker host name of the backup, default: this host).
+EOF
+}
+
+# Parse the options of the restore commands into OPT_* variables, the other arguments into ARGS
+function parse_options {
+	OPT_HOST=$HOSTNAME OPT_SNAPSHOT="" OPT_TARGET="" OPT_IN_PLACE=false OPT_FROM="" ARGS=()
+	while [ $# -gt 0 ] ; do
+		case "$1" in
+			--host|--snapshot|--target|--from)
+				if [ $# -lt 2 ] ; then echo "[ERROR] Missing value for option $1" ; return 1 ; fi
+				case "$1" in
+					--host) OPT_HOST=$2 ;;
+					--snapshot) OPT_SNAPSHOT=$2 ;;
+					--target) OPT_TARGET=${2%/} ;;
+					--from) OPT_FROM=$2 ;;
+				esac
+				shift 2 ;;
+			--in-place) OPT_IN_PLACE=true ; shift ;;
+			-*) echo "[ERROR] Unknown option $1" ; usage ; return 1 ;;
+			*) ARGS+=("$1") ; shift ;;
+		esac
+	done
+}
+
+# Print "ID PATH" of the newest snapshot (of host OPT_HOST, or the snapshot OPT_SNAPSHOT) containing a path
+# equal to (exact) or ending with (suffix) VALUE ; find_snapshot exact|suffix VALUE DESCRIPTION
+function find_snapshot {
+	local result
+	if [[ "$OPT_SNAPSHOT" != "" ]] ; then
+		result=$(restic snapshots --json "$OPT_SNAPSHOT")
+	else
+		result=$(restic snapshots --json --host "$OPT_HOST")
+	fi
+	result=$(echo "$result" | jq -r --arg mode "$1" --arg v "$2" '[.[] | . as $s
+		| (.paths[] | select(if $mode == "exact" then . == $v else endswith($v) end)) as $p
+		| "\($s.id) \($p)"] | last // empty' 2> /dev/null)
+	if [[ "$result" == "" ]] ; then
+		if [[ "$OPT_SNAPSHOT" != "" ]] ; then
+			echo "[ERROR] Snapshot $OPT_SNAPSHOT not found or it does not contain $3" >&2
+		else
+			echo "[ERROR] No snapshot of $3 found for host $OPT_HOST (see the list command, use --host for another host)" >&2
+		fi
+		return 1
+	fi
+	echo "$result"
+}
+
+# Check that the root fs of the host is mounted read-write (needed to restore files)
+function check_root_fs_writable {
+	if [ ! -w /root_fs ] ; then
+		echo "[ERROR] The root fs of the host is mounted read-only at /root_fs, restore with ./restore.sh (or mount it with '-v /:/root_fs')"
+		return 1
+	fi
+}
+
+# Check that a directory of the host does not exist or is empty ; check_empty_target DIRECTORY
+function check_empty_target {
+	if [ -e "/root_fs$1" ] && [ -n "$(ls -A "/root_fs$1" 2> /dev/null)" ] ; then
+		echo "[ERROR] Target directory $1 already exists and is not empty"
+		return 1
+	fi
+}
+
+# Print the names of the running containers using a directory of the host (as mount or label) or a volume
+# containers_using dir|volume NAME
+function containers_using {
+	if [[ "$1" == "volume" ]] ; then
+		docker_api GET /containers/json -G --data-urlencode "filters={\"volume\":[\"$2\"]}" | jq -r '.[].Names[0] | ltrimstr("/")'
+	else
+		docker_api GET /containers/json | jq -r --arg d "$2" '.[]
+			| select(any(.Mounts[]?; .Source == $d or (.Source | startswith($d + "/")))
+				or ((.Labels["napnap75.backup.dirs"] // "") | split(" ") | index($d)))
+			| .Names[0] | ltrimstr("/")'
+	fi
+}
+
+# Restore a snapshot folder to a directory, deleting the files which are not in the snapshot when in place,
+# with the containers using it stopped ; restore_folder SNAPSHOT_ID FOLDER TARGET_DIR IN_PLACE CONTAINERS...
+function restore_folder {
+	local id=$1 folder=$2 target=$3 in_place=$4 rc container meta
+	shift 4
+	for container in "$@" ; do control_container "$container" stop ; done
+	if $in_place ; then
+		restic restore "$id:$folder" --target "/root_fs$target" --delete
+	else
+		restic restore "$id:$folder" --target "/root_fs$target"
+	fi
+	rc=$?
+	if [ $rc -eq 0 ] ; then
+		# restic restores the contents of the folder: apply the owner and mode of the folder itself to the target
+		meta=$(restic ls --json "$id" "$folder" 2> /dev/null | jq -r --arg f "$folder" \
+			'select(.struct_type == "node" and .path == $f) | "\(.uid):\(.gid) \(.mode % 512)"' | head -1)
+		if [[ "$meta" != "" ]] ; then
+			chown "${meta% *}" "/root_fs$target"
+			chmod "$(printf '%o' "${meta#* }")" "/root_fs$target"
+		fi
+	fi
+	for container in "$@" ; do control_container "$container" start ; done
+	if [ $rc -ne 0 ] ; then
+		echo "[ERROR] Restore failed (restic exit code $rc)"
+	fi
+	return $rc
+}
+
+function cmd_list {
+	parse_options "$@" || return 1
+	local host_args=(--host "$OPT_HOST")
+	if [[ "$OPT_HOST" == "all" ]] ; then host_args=() ; fi
+	printf "%-6s  %-16s  %-8s  %-12s  %s\n" TYPE DATE SNAPSHOT HOST "NAME (restore argument)"
+	restic snapshots --json --latest 1 "${host_args[@]}" | jq -r '
+		sort_by(.paths[0]) | .[] | .paths[0] as $p
+		| (if ($p | test("^/root_fs/.*/volumes/[^/]+/_data$")) then ["volume", ($p | capture("/volumes/(?<v>[^/]+)/_data$").v)]
+			elif ($p | startswith("/root_fs/")) then ["dir", ($p | ltrimstr("/root_fs"))]
+			else ["db", ($p | ltrimstr("/") | rtrimstr(".sql.gz") | sub("—"; " "))] end) as [$type, $name]
+		| ((.tags // []) | map(select(startswith("container=")) | ltrimstr("container=")) | first // "") as $c
+		| [$type, (.time[0:16] | sub("T"; " ")), .short_id, .hostname,
+			$name + (if $c != "" and $type != "db" then "  (container \($c))" else "" end)] | @tsv' \
+	| while IFS=$'\t' read -r type time id host name ; do
+		printf "%-6s  %-16s  %-8s  %-12s  %s\n" "$type" "$time" "$id" "$host" "$name"
+	done
+}
+
+function cmd_restore_dir {
+	parse_options "$@" || return 1
+	local dir=${ARGS[0]%/} target found containers=()
+	if [ ${#ARGS[@]} -ne 1 ] || [[ "$dir" != /?* ]] ; then usage ; return 1 ; fi
+	check_root_fs_writable || return 1
+	found=$(find_snapshot exact "/root_fs$dir" "directory $dir") || return 1
+	if $OPT_IN_PLACE ; then
+		target=$dir
+		mapfile -t containers < <(containers_using dir "$dir")
+	else
+		target=${OPT_TARGET:-$dir-restore}
+		check_empty_target "$target" || return 1
+	fi
+	echo "[INFO] Restoring directory $dir from snapshot ${found:0:8} to $target"
+	restore_folder "${found%% *}" "${found#* }" "$target" $OPT_IN_PLACE "${containers[@]}" || return 1
+	echo "[INFO] Directory $dir restored to $target"
+	if ! $OPT_IN_PLACE && ls "/root_fs$target" | grep -q -E '^(docker-)?compose\.ya?ml$' ; then
+		echo "[INFO] To replace the original by the restored copy (named volumes are not restored by this):"
+		echo "       cd $dir && docker compose down && cd .. && mv $dir $dir-old && mv $target $dir && cd $dir && docker compose up -d"
+	fi
+}
+
+function cmd_restore_volume {
+	parse_options "$@" || return 1
+	local name=${ARGS[0]} found id folder volume tags labels mountpoint containers=()
+	if [ ${#ARGS[@]} -ne 1 ] ; then usage ; return 1 ; fi
+	check_root_fs_writable || return 1
+	found=$(find_snapshot suffix "/volumes/$name/_data" "volume $name") || return 1
+	id=${found%% *} folder=${found#* }
+	if [[ "$OPT_TARGET" != "" ]] ; then
+		check_empty_target "$OPT_TARGET" || return 1
+		echo "[INFO] Restoring the files of volume $name from snapshot ${id:0:8} to $OPT_TARGET"
+		restore_folder "$id" "$folder" "$OPT_TARGET" false || return 1
+		echo "[INFO] Files of volume $name restored to $OPT_TARGET"
+		return 0
+	fi
+	volume=$(volume_info "$name")
+	if [[ "$volume" == "" ]] ; then
+		# Create the volume, with the compose labels recorded in the snapshot tags so that compose adopts it
+		tags=$(restic snapshots --json "$id" | jq -c '.[0].tags // [] | map(capture("^(?<key>[^=]+)=(?<value>.*)$")) | from_entries')
+		labels=$(echo "$tags" | jq -c 'if .compose_project and .compose_volume then
+			{"com.docker.compose.project": .compose_project, "com.docker.compose.volume": .compose_volume} else {} end')
+		echo "[INFO] Creating volume $name (labels: $labels)"
+		volume=$(docker_api POST /volumes/create -H "Content-Type: application/json" \
+			-d "$(jq -nc --arg n "$name" --argjson l "$labels" '{Name: $n, Labels: $l}')")
+		if [[ "$(echo "$volume" | jq -r '.Name // empty' 2> /dev/null)" != "$name" ]] ; then
+			echo "[ERROR] Unable to create volume $name: $volume"
+			return 1
+		fi
+	else
+		mapfile -t containers < <(containers_using volume "$name")
+	fi
+	mountpoint=$(echo "$volume" | jq -r '.Mountpoint')
+	echo "[INFO] Restoring volume $name from snapshot ${id:0:8} to $mountpoint"
+	restore_folder "$id" "$folder" "$mountpoint" true "${containers[@]}" || return 1
+	echo "[INFO] Volume $name restored"
+}
+
+function cmd_restore_db {
+	parse_options "$@" || return 1
+	local container=${ARGS[0]} database=${ARGS[1]} file found container_id code exec_id exit_code
+	if [ ${#ARGS[@]} -ne 2 ] ; then usage ; return 1 ; fi
+	file="/${OPT_FROM:-$container}—${database}.sql.gz"
+	found=$(find_snapshot exact "$file" "database dump $file") || return 1
+	if [[ "$OPT_TARGET" != "" ]] ; then
+		check_root_fs_writable || return 1
+		mkdir -p "/root_fs$OPT_TARGET"
+		echo "[INFO] Writing database dump $file from snapshot ${found:0:8} to $OPT_TARGET"
+		restic dump "${found%% *}" "$file" | gunzip > "/root_fs$OPT_TARGET${file%.gz}" || return 1
+		echo "[INFO] Database dump written to $OPT_TARGET${file%.gz}"
+		return 0
+	fi
+	container_id=$(docker_api GET "/containers/$container/json" | jq -r 'select(.State.Running) | .Id // empty')
+	if [[ "$container_id" == "" ]] ; then
+		echo "[ERROR] Container $container not found or not running"
+		return 1
+	fi
+	echo "[INFO] Restoring database dump $file from snapshot ${found:0:8} into container $container"
+	# Old dumps of MySQL servers contain the GTIDs, which can only be set in a server without GTID history
+	restic dump "${found%% *}" "$file" | gunzip | sed '/^SET @@GLOBAL.GTID_PURGED/d' > /tmp/restore.sql
+	if [ "${PIPESTATUS[0]}${PIPESTATUS[1]}" != "00" ] ; then
+		echo "[ERROR] Unable to read the database dump from the repository"
+		rm -f /tmp/restore.sql
+		return 1
+	fi
+	# Copy the SQL file into the container (the Docker API can not pass stdin to an exec without a hijacked connection)
+	code=$(tar -C /tmp -cf - restore.sql | docker_api PUT "/containers/$container_id/archive?path=/tmp" \
+		-T - -H "Content-Type: application/x-tar" -o /dev/null -w "%{http_code}")
+	rm -f /tmp/restore.sql
+	if [[ "$code" != "200" ]] ; then
+		echo "[ERROR] Unable to copy the database dump into container $container (HTTP status $code)"
+		return 1
+	fi
+	exec_id=$(create_exec "$container_id" "$RESTORE_SCRIPT" /tmp/restore.sql)
+	exec_output "$exec_id"
+	exit_code=$(docker_api GET "/exec/$exec_id/json" | jq -r '.ExitCode // empty')
+	if [[ "$exit_code" != "0" ]] ; then
+		echo "[ERROR] Unable to restore the database dump into container $container (exit code $exit_code)"
+		return 1
+	fi
+	echo "[INFO] Database $database restored into container $container"
+}
+
+function cmd_browse {
+	local i rc=0
+	if [ ! -c /dev/fuse ] ; then
+		echo "[ERROR] /dev/fuse not available, use ./restore.sh browse (or '--device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:unconfined')"
+		return 1
+	fi
+	mkdir -p /mnt/restic
+	restic mount /mnt/restic > /tmp/restic_mount.log 2>&1 &
+	for i in $(seq 60) ; do
+		[ -d /mnt/restic/snapshots ] && break
+		sleep 1
+	done
+	if [ ! -d /mnt/restic/snapshots ] ; then
+		echo "[ERROR] Unable to mount the repository"
+		cat /tmp/restic_mount.log
+		kill %1 2> /dev/null
+		return 1
+	fi
+	if [ $# -gt 0 ] ; then
+		"$@"
+		rc=$?
+	else
+		echo "[INFO] The repository is mounted at /mnt/restic. Each snapshot contains one directory, volume or database"
+		echo "       dump: ids/ID/... (IDs from the list command), hosts/HOST/TIME/..., tags/container=NAME/TIME/..."
+		echo "       The root fs of the host is /root_fs (to copy files back). Exit the shell to unmount."
+		(cd /mnt/restic && bash -i)
+	fi
+	fusermount -u /mnt/restic
+	wait
+	return $rc
+}
+
+if [[ "$1" =~ ^(help|-h|--help)$ ]] ; then
+	usage
+	exit 0
+fi
+
 # Detect the API version of the Docker daemon (the unversioned /version endpoint works with every version)
 if [ ! -S "$DOCKER_SOCKET" ] ; then
 	echo "[ERROR] Docker socket $DOCKER_SOCKET not found. Have you mounted it with the following option : '-v /var/run/docker.sock:/var/run/docker.sock:ro' ?"
@@ -307,7 +609,7 @@ echo "[INFO] Using Docker API version $DOCKER_API_VERSION"
 
 # Use the name of the Docker host (instead of the random container id) as hostname for the snapshots
 NODE_NAME=$(docker_api GET /info | jq -r '.Name // empty')
-if [[ "$NODE_NAME" != "" ]] ; then
+if [[ "$NODE_NAME" != "" && "$NODE_NAME" != "$HOSTNAME" ]] ; then
 	echo "[INFO] Using Docker host name $NODE_NAME instead of $HOSTNAME as hostname"
 	HOSTNAME="$NODE_NAME"
 fi
@@ -329,6 +631,22 @@ if [[ "$RESTIC_REPOSITORY" = sftp:* ]] ; then
 	echo "IdentityFile /tmp/foreign_host_key" >> /root/.ssh/config
 	echo "StrictHostKeyChecking no" >> /root/.ssh/config
 fi
+
+# Restore commands (without the check of the repository)
+case "$1" in
+	list|restore-dir|restore-volume|restore-db|browse)
+		command=$1
+		shift
+		"cmd_${command//-/_}" "$@"
+		exit $?
+		;;
+	""|run-once) ;;
+	*)
+		echo "[ERROR] Unknown command $1"
+		usage
+		exit 1
+		;;
+esac
 
 # First check the connection and the repository
 check_ok=0

@@ -53,11 +53,12 @@ Note : the SSH host key of the remote host is not verified (`StrictHostKeyChecki
 - `BACKUP_TIME` : daily start time of the backup in the format `HH:MM` (in the time zone `TZ`), e.g. `BACKUP_TIME=02:30`. If not set (or invalid), a random time between 0:00 and 7:00 is chosen at container start (useful if several hosts backup to the same repository).
 - `TZ` : time zone used for the backup schedule and the log output, e.g. `TZ=Europe/Berlin`.
 - `NO_CHECK=true` (also `yes`, `1` or `on`) : skip the `restic check` of the repository at container start.
+- `BACKUP_EXTRA_DIRS` : additional directories of the host to backup, separated by spaces, which do not belong to a container (e.g. a directory with env files shared by several services, or the directory of the backup container itself with its `.env`).
 
 # Usage (telling what to backup)
 On your other containers (because the Docker socket is mounted on the backup container, the script will be able to read it directly), add the following labels to tell what to backup. Multiple values are separated by **spaces** (so paths and names must not contain spaces) :
 - `napnap75.backup.dirs=%DIRECTORY_ON_THE_HOST% %ANOTHER_DIRECTORY%` to backup directories from the Docker host
-- `napnap75.backup.databases=%DATABASE_NAME% %ANOTHER_DATABASE%` to backup MySQL/MariaDB databases. The dump runs inside the database container as `root` with `mariadb-dump` (or `mysqldump` if not available), the root password is taken from the container's environment variables `MARIADB_ROOT_PASSWORD`, `MYSQL_ROOT_PASSWORD` or their `_FILE` variants (as used by the official images), otherwise root must have no password on localhost. The dump is stored as `/%CONTAINER_NAME%—%DATABASE_NAME%.sql.gz` in the snapshot. Tested with MariaDB 10.11, LTS and latest and MySQL 8.4 and latest.
+- `napnap75.backup.databases=%DATABASE_NAME% %ANOTHER_DATABASE%` to backup MySQL/MariaDB databases. The dump runs inside the database container as `root` with `mariadb-dump` (or `mysqldump` if not available), the root password is taken from the container's environment variables `MARIADB_ROOT_PASSWORD`, `MYSQL_ROOT_PASSWORD` or their `_FILE` variants (as used by the official images), otherwise root must have no password on localhost. The dump is stored as `/%CONTAINER_NAME%—%DATABASE_NAME%.sql.gz` in the snapshot (MySQL: without GTIDs, so that it can be restored into any server). Tested with MariaDB 10.11, LTS and latest and MySQL 8.4 and latest.
 - `napnap75.backup.volumes=%VOLUME_NAME% %ANOTHER_VOLUME%` to backup Docker volumes (local driver). For a container started by Docker Compose, the volume name as written in the compose file is enough (the compose project prefix, e.g. `myproject_data` for `data`, is added automatically if needed). The data is backed up from the volume's directory on the host (e.g. `/root_fs/var/lib/docker/volumes/%VOLUME_NAME%/_data` in the snapshot).
 
 # Usage (additional functionalities)
@@ -73,10 +74,59 @@ On your other containers (because the Docker socket is mounted on the backup con
 If you want to troubleshoot or manage your backups, run `docker exec -it %NAME_OF_YOUR_CONTAINER% bash` with a running container and use the `restic` command (see https://restic.readthedocs.io/en/stable/manual.html) :
 - In case of a problem with the repository use `restic check`, `restic prune` or `restic repair index`.
 - To reduce the size of the repository use `restic forget --prune`.
-- To restore some backup use `restic restore`.
-- To restore a database dump (on the host) : `docker exec %NAME_OF_YOUR_CONTAINER% restic dump latest "/%CONTAINER_NAME%—%DATABASE_NAME%.sql.gz" | gunzip | docker exec -i %CONTAINER_NAME% sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD"'` (use `mysql` and `$MYSQL_ROOT_PASSWORD` for MySQL; dumps of MySQL servers with GTIDs enabled can only be restored into a server without GTID history).
+- To restore directories, volumes or databases see [Restore](#restore).
 
 To run a single backup immediately (e.g. for testing), start the container with the command `/bin/docker-backup.sh run-once`.
+
+# Restore
+## Be prepared
+- **Keep the restic password outside of the backed up hosts**, e.g. in a password manager that also works offline, and a copy on paper. Without the password the repository can not be read at all. `restic key add` adds a second password to the repository (e.g. one only on paper).
+- The SSH key is only used to log in to the SFTP host: on a new host create a new key pair and add the public key to the `authorized_keys` of the backup user (and remove the key of a lost host).
+- Symbolic links are backed up as links, not their targets: also backup directories which are linked from the application directories (e.g. shared env files) and the directory of the backup container, with `BACKUP_EXTRA_DIRS`.
+- **Recommended layout**: one directory per application, containing the compose file, the `.env` and the data as relative bind mounts (`./data:/data`), backed up with `napnap75.backup.dirs`. Such a directory can be restored, inspected and swapped as a whole. On Linux, bind mounts are as fast as volumes. Named volumes are supported too, but can only be restored in place (or as files). Backup databases as dumps (`napnap75.backup.databases`), not their data directories.
+
+## How the backups are stored
+Each directory, volume and database dump is a separate snapshot, with the Docker host name as host and tags describing it (`container=`, `type=dir|volume|db`, `volume=`, `compose_project=`, `compose_volume=`, `database=`; snapshots of older versions of this image have no tags).
+
+| What | Path in the snapshot |
+|---|---|
+| Directory | `/root_fs/%DIRECTORY%` |
+| Volume | `/root_fs/var/lib/docker/volumes/%VOLUME%/_data` |
+| Database | `/%CONTAINER%—%DATABASE%.sql.gz` |
+
+## Restore commands
+Run `./restore.sh %COMMAND%` in the directory of the provided `docker-compose.yml`: it starts a one-off container with the configuration of `docker-compose.yml`/`.env` and the root fs of the host mounted read-write (the services `restore` and `browse`, which are not started by `docker compose up`). Without this compose file, run `/bin/docker-backup.sh %COMMAND%` in a container with the same settings as the backup container, but `-v /:/root_fs` (read-write). `./restore.sh help` shows all options.
+
+Without `--snapshot ID` the latest snapshot is used, of this host or of the host given with `--host` (the old host name when restoring on a new host). Directories are paths on the host.
+
+- `./restore.sh list [--host HOST|all]` : the latest snapshot of each directory, volume and database dump, with the argument for the restore commands. Older snapshots: `docker exec %NAME_OF_YOUR_CONTAINER% restic snapshots --path /root_fs/%DIRECTORY%`.
+- `./restore.sh restore-dir DIRECTORY` : restores the directory to `DIRECTORY-restore` (which must not exist or be empty), with the owner and permissions of the snapshot. `--target OTHER_DIRECTORY` restores it elsewhere. `--in-place` restores it to its original place: files which are not in the snapshot are deleted, running containers using the directory (mount or label) are stopped before and started after. If the restored directory contains a compose file, the commands to replace the original by the copy are shown (the original is kept as `DIRECTORY-old`). Do not start the copy under the name `DIRECTORY-restore` if its compose file uses absolute paths to the original directory or fixed project or volume names (`name:`, `COMPOSE_PROJECT_NAME`, `external`): it would use the data of the original.
+- `./restore.sh restore-volume VOLUME` : restores the volume in place: files which are not in the snapshot are deleted, running containers using the volume are stopped before and started after. A missing volume is created, with the compose labels of the snapshot, so that `docker compose up` uses it. `--target DIRECTORY` restores the files of the volume to a directory instead.
+- `./restore.sh restore-db CONTAINER DATABASE` : restores the dump into the running database container (as `root`, with the password from its environment like the backup), existing tables are replaced. `--from OLD_CONTAINER` if the dump was made from a container with another name, `--target DIRECTORY` writes the SQL file to a directory instead.
+- `./restore.sh browse` : mounts the repository with FUSE at `/mnt/restic` and opens a shell there: `ids/ID/...` (IDs from `list`), `hosts/HOST/TIME/...`, `tags/container=NAME/TIME/...`. The root fs of the host is `/root_fs`, to copy single files back. Needs `/dev/fuse` on the host. Without FUSE, a single file can be written with `docker exec %NAME_OF_YOUR_CONTAINER% restic dump ID /root_fs/%PATH% > file`.
+
+The restore commands can not run while the daily backup removes old snapshots (the repository is locked), run them again later.
+
+## Use cases
+### Roll back the data of an application
+1. Find the snapshot: `./restore.sh list` (or the older snapshots, see above).
+2. Inspect it: `./restore.sh restore-dir /home/pi/app --snapshot ID` and compare `/home/pi/app-restore` with `/home/pi/app`.
+3. Restore it: `./restore.sh restore-dir /home/pi/app --snapshot ID --in-place`, or replace the original by the copy with the commands shown.
+4. Volumes and databases of the application: `./restore.sh restore-volume VOLUME --snapshot ID`, `./restore.sh restore-db CONTAINER DATABASE --snapshot ID`.
+
+### Restore single files or only the configuration
+Use `./restore.sh browse` and copy the files to `/root_fs/...`, or restore the directory to another place (`restore-dir DIRECTORY --target /tmp/app`) and copy what is needed.
+
+### Complete restore on a new host
+1. Install Docker, clone this repository, create the `.env` (repository, restic password, new SSH key added on the SFTP host, see above) and build the image: `docker compose build --pull`. Do not start the backup yet.
+2. `./restore.sh list --host OLD_HOST` shows what can be restored.
+3. Restore the directories to their original places, first the extra directories (e.g. shared env files): `./restore.sh restore-dir DIRECTORY --in-place --host OLD_HOST` for each one.
+4. Applications with named volumes: run `docker compose create` in the application directory (creates the volumes without starting the containers), then `./restore.sh restore-volume VOLUME --host OLD_HOST`. Volumes must be restored before the application starts for the first time, otherwise it initialises them with new data.
+5. Applications with databases: start the database service only (`docker compose up -d %DB_SERVICE%`), restore the dump with `./restore.sh restore-db CONTAINER DATABASE --host OLD_HOST`, then start the application (`docker compose up -d`). Applications without database: `docker compose up -d`.
+6. Start the backup: `docker compose up -d` in the directory of this repository. If the new host has another name, its snapshots are stored under the new name.
+
+### Test the backups
+Restoring on another host is the best test of the backups (and of the complete restore): the copy does not conflict with the running original, e.g. `./restore.sh restore-dir /home/pi/app --host OLD_HOST --target /tmp/restore-test/app`.
 
 # Examples
 ## Backup a directory, a volume or a database to a local repo (docker run on a single host)
@@ -125,4 +175,4 @@ secrets:
 # Development
 - `make build` builds the image, `make update` rebuilds the image with the current base image and restarts the container, `make test-local` runs a backup against a test repository in `/tmp/restic_repo`, `make clean` removes the test files.
 - `make shell` opens a bash in the container with the configuration from `docker-compose.yml`/`.env` (instead of starting the backup loop), `make debug-once` runs a single backup with trace output (`bash -x`).
-- The GitHub Actions workflow (`.github/workflows/ci.yml`) builds the image and tests backups to a local, SFTP and S3 repository, of directories (restored and compared), volumes and MariaDB/MySQL databases (restored), stop/start of containers, the scheduled start time, waiting for a locked repository, error cases and the Slack/InfluxDB/Graphite notifications.
+- The GitHub Actions workflow (`.github/workflows/ci.yml`) builds the image and tests backups to a local, SFTP and S3 repository, of directories (restored and compared), volumes and MariaDB/MySQL databases (restored), the restore commands, stop/start of containers, the scheduled start time, waiting for a locked repository, error cases and the Slack/InfluxDB/Graphite notifications.

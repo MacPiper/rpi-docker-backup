@@ -2,6 +2,7 @@ services:
   docker-backup:
     container_name: rpi-backup
     build: .
+    image: rpi-docker-backup:local
     restart: unless-stopped
     # somehow ssh/sftp to diskstation does no more work with bridge network
     network_mode: "host"
@@ -18,4 +19,24 @@ services:
       - RESTIC_PASSWORD=${RESTIC_PASSWORD}
       - SFTP_KEY_FILE=${SFTP_KEY_FILE}
       - BACKUP_TIME=${BACKUP_TIME:-}
+      - BACKUP_EXTRA_DIRS=${BACKUP_EXTRA_DIRS:-}
       - TZ=Europe/Berlin
+
+  # One-off containers of ./restore.sh (not started by "docker compose up"): the root fs of the host is
+  # mounted read-write to restore files, "browse" can mount the repository with FUSE
+  restore:
+    extends: docker-backup
+    container_name: rpi-backup-restore
+    profiles: [restore]
+    restart: "no"
+    volumes:
+      - /:/root_fs
+  browse:
+    extends: restore
+    container_name: rpi-backup-browse
+    devices:
+      - /dev/fuse
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined

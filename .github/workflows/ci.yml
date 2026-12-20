@@ -136,6 +136,83 @@ jobs:
           docker rm -fv app-plain-vol app-compose-vol
           docker volume rm ci-plain-vol ciproj_data
 
+      - name: Test restore commands (list, restore-dir, restore-volume, browse) and tags
+        run: |
+          RUN=(docker run --rm --network "$NET" -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo"
+               -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock)
+          # a directory of a container, a volume of a compose project and an extra directory of the host
+          mkdir -p rdata extra && echo v1 > rdata/file && echo extra > extra/file
+          docker volume create --label com.docker.compose.project=rproj --label com.docker.compose.volume=vol rproj_vol
+          docker run --rm -v rproj_vol:/v alpine sh -c 'echo vol-v1 > /v/file'
+          docker run -d --name app-restore -v "$PWD/rdata:/data" -v rproj_vol:/vol --label "napnap75.backup.dirs=$PWD/rdata" \
+            --label "com.docker.compose.project=rproj" --label "napnap75.backup.volumes=vol" alpine sleep infinity
+          "${RUN[@]}" -v /:/root_fs:ro -e "BACKUP_EXTRA_DIRS=$PWD/extra" "$IMAGE" /bin/docker-backup.sh run-once > rbackup.log
+          grep -F "[INFO] Backing up extra dir $PWD/extra" rbackup.log
+          # the snapshots are tagged with the container, the type and the volume
+          "${RUN[@]}" "$IMAGE" restic snapshots --json --latest 1 > rsnap.json
+          jq -e --arg p "/root_fs$PWD/rdata" '.[] | select(.paths[0] == $p) | .tags | index("container=app-restore") and index("type=dir")' rsnap.json
+          jq -e '.[] | select(.paths[0] | endswith("/volumes/rproj_vol/_data")) | .tags
+            | index("type=volume") and index("volume=rproj_vol") and index("compose_project=rproj") and index("compose_volume=vol")' rsnap.json
+          first=$(jq -r --arg p "/root_fs$PWD/rdata" '.[] | select(.paths[0] == $p) | .short_id' rsnap.json)
+          # second state
+          echo v2 > rdata/file && echo added > rdata/added
+          docker run --rm -v rproj_vol:/v alpine sh -c 'echo vol-v2 > /v/file'
+          "${RUN[@]}" -v /:/root_fs:ro "$IMAGE" /bin/docker-backup.sh run-once > /dev/null
+          # list
+          "${RUN[@]}" -v /:/root_fs:ro "$IMAGE" /bin/docker-backup.sh list | tee list.log
+          grep -E "^dir .* $PWD/rdata  \(container app-restore\)$" list.log
+          grep -E "^dir .* $PWD/extra$" list.log
+          grep -E "^volume .* rproj_vol  \(container app-restore\)$" list.log
+          # restore commands need a writable root fs
+          set +e
+          "${RUN[@]}" -v /:/root_fs:ro "$IMAGE" /bin/docker-backup.sh restore-dir "$PWD/rdata" > ro.log 2>&1
+          rc=$?
+          set -e
+          [ $rc -ne 0 ]
+          grep -F "mounted read-only" ro.log
+          # restore-dir: by default to DIRECTORY-restore (latest snapshot)
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-dir "$PWD/rdata"
+          [ "$(cat rdata-restore/file)" == "v2" ]
+          [ -f rdata-restore/added ]
+          # owner and mode of the restored directory are those of the original
+          [ "$(stat -c '%u:%g %a' rdata-restore)" == "$(stat -c '%u:%g %a' rdata)" ]
+          # ... and not again into the same (not empty) directory
+          set +e
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-dir "$PWD/rdata" > again.log 2>&1
+          rc=$?
+          set -e
+          [ $rc -ne 0 ]
+          grep -F "already exists and is not empty" again.log
+          # restore-dir --in-place of an older snapshot: files not in the snapshot are deleted, the container is stopped and started
+          since=$(date +%s)
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-dir "$PWD/rdata" --in-place --snapshot "$first"
+          [ "$(cat rdata/file)" == "v1" ]
+          [ ! -e rdata/added ]
+          sleep 1
+          events=$(docker events --since "$since" --until "$(date +%s)" --filter container=app-restore --format '{{.Action}}' | tr '\n' ' ')
+          echo "events: $events"
+          [[ "$events" == *stop*start* ]]
+          # restore-volume: in place, the container using it is stopped and started
+          docker run --rm -v rproj_vol:/v alpine sh -c 'echo broken > /v/file'
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-volume rproj_vol
+          [ "$(docker run --rm -v rproj_vol:/v alpine cat /v/file)" == "vol-v2" ]
+          [ "$(docker inspect -f '{{.State.Running}}' app-restore)" == "true" ]
+          # restore-volume --target: the files only
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-volume rproj_vol --target "$PWD/vol-files"
+          [ "$(cat vol-files/file)" == "vol-v2" ]
+          # restore-volume of a missing volume: created with the compose labels
+          docker rm -fv app-restore
+          docker volume rm rproj_vol
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-volume rproj_vol
+          [ "$(docker volume inspect -f '{{index .Labels "com.docker.compose.project"}}/{{index .Labels "com.docker.compose.volume"}}' rproj_vol)" == "rproj/vol" ]
+          [ "$(docker run --rm -v rproj_vol:/v alpine cat /v/file)" == "vol-v2" ]
+          docker volume rm rproj_vol
+          # browse: the repository is mounted with FUSE
+          "${RUN[@]}" -v /:/root_fs:ro --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:unconfined \
+            "$IMAGE" /bin/docker-backup.sh browse sh -c "ls /mnt/restic/ids/$first/root_fs$PWD/rdata; ls /mnt/restic/tags" | tee browse.log
+          grep -x file browse.log
+          grep -x "container=app-restore" browse.log
+
       - name: Test scheduled backup with BACKUP_TIME
         run: |
           # start time one minute from now in the container's time zone
@@ -279,11 +356,24 @@ jobs:
             head -3 dump.sql
             [ "$(grep -c $'\r' dump.sql)" -eq 0 ]
             grep -q "CREATE DATABASE" dump.sql
+            # MySQL: dumped without GTIDs, so that it can be restored into a server with GTID history
+            if grep -q "GTID_PURGED" dump.sql; then echo "dump contains GTIDs"; exit 1; fi
+            # restore-db into the running container
             sql -e "DROP DATABASE citest"
-            # MySQL dumps with GTIDs (default in newer MySQL) can only be restored into a server without GTID history
-            [[ "$image" == mysql:* ]] && sql -e "RESET BINARY LOGS AND GTIDS"
-            sql < dump.sql
+            docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              "$IMAGE" /bin/docker-backup.sh restore-db db-test citest
             [ "$(sql -N -e "SELECT v FROM citest.t")" == 'first line\nsecond line äöü' ]
+            # restore-db --target: the SQL file only
+            sqldir="$PWD/sql-${image//[:.]/-}"
+            docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              -v /var/run/docker.sock:/var/run/docker.sock -v /:/root_fs \
+              "$IMAGE" /bin/docker-backup.sh restore-db db-test citest --target "$sqldir"
+            grep -q "CREATE DATABASE" "$sqldir/db-test—citest.sql"
             docker rm -fv db-test
             echo "::endgroup::"
           done
@@ -390,6 +480,6 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          docker rm -fv lock-holder app-multi app-nostop slack-mock s3-test-server app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb graphite db-test sftp-test-server || true
+          docker rm -fv lock-holder app-multi app-nostop app-restore slack-mock s3-test-server app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb graphite db-test sftp-test-server || true
           docker network rm "$NET" || true
-          docker volume rm ci-plain-vol ciproj_data || true
+          docker volume rm ci-plain-vol ciproj_data rproj_vol || true
