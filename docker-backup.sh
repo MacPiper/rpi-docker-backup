@@ -35,7 +35,7 @@ function notify_graphite {
 	prefix="backup.${HOSTNAME//[^A-Za-z0-9_-]/_}"
 	for metric in "$@" ; do
 		echo "$prefix.${metric%%=*} ${metric#*=} $now"
-	done | timeout 10 bash -c 'cat > "/dev/tcp/$0/$1"' "$host" "$port" \
+	done | timeout 10 bash -c 'cat > "/dev/tcp/$0/$1"' "$host" "$port" 2> /dev/null \
 		|| echo "[WARNING] Unable to send the metrics to Graphite at $host:$port"
 }
 
