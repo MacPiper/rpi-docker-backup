@@ -38,6 +38,9 @@ function notify_graphite {
 		|| echo "[WARNING] Unable to send the metrics to Graphite at $host:$port"
 }
 
+# Boolean values of settings and labels (case insensitive)
+function is_true { [[ "${1,,}" =~ ^(true|yes|1|on)$ ]] ; }
+
 # Remember the id of the snapshot created by the last restic backup (from restic_check.log)
 SNAPSHOT_IDS=/tmp/snapshot_ids
 function record_snapshot {
@@ -87,61 +90,60 @@ function check_repository {
 	return $return_value
 }
 
-# Backup one directory using Restic
-function backup_dir {
-	# Check if the dir to backup is mounted as a subdirectory of /root inside this container
-	if [ -d "/root_fs$1" ] ; then
-		while true ; do
-			restic --host $2 backup /root_fs$1 &> restic_check.log
-			if [ $? -ne 0 ]; then
-				if grep -q "repository is already locked" restic_check.log ; then
-					echo "[INFO] Repository locked, waiting ... and trying to unlock before trying to backup again"
-					sleep $(($RANDOM % 600))
-					restic unlock
-					continue
-				else
-					echo "[ERROR] Unable to create repository"
-					cat restic_check.log
-					return $?
-				fi
-			else
-				cat restic_check.log
-				record_snapshot
-				return 0
-			fi
-		done
-	else
-		echo "[ERROR] Directory $1 not found. Have you mounted the root fs from your host with the following option : '-v /:/root_fs:ro' ?"
-		return -1
-	fi
-}
-
-# Backup one file using Restic
-function backup_file {
+# Run restic, retrying while the repository is locked, and report the result
+# backup_with_retry DESCRIPTION INPUT_FILE RESTIC_ARGS... (INPUT_FILE is passed on stdin, may be empty)
+# Returns 0 on success, otherwise the exit code of restic (3: snapshot created, but some files could not be read)
+function backup_with_retry {
+	local description=$1 input=${2:-/dev/null} rc
+	shift 2
 	while true ; do
-		cat $1 | restic backup --host $3 --stdin --stdin-filename $2 &> restic_check.log
-		if [ $? -ne 0 ]; then
-			if grep -q "repository is already locked" restic_check.log ; then
-				echo "[INFO] Repository locked, waiting ... and trying to unlock before trying to backup again"
-				sleep $(($RANDOM % 600))
-				restic unlock
-				continue
-			else
-				echo "[ERROR] Unable to create repository"
-				cat restic_check.log
-				return $?
-			fi
-		else
-			cat restic_check.log
-			record_snapshot
-			return 0
+		restic "$@" < "$input" &> restic_check.log
+		rc=$?
+		if [ $rc -ne 0 ] && grep -q "repository is already locked" restic_check.log ; then
+			echo "[INFO] Repository locked, waiting ... and trying to unlock before trying to backup again"
+			sleep $(($RANDOM % 600))
+			restic unlock
+			continue
 		fi
+		cat restic_check.log
+		case $rc in
+			0)
+				record_snapshot
+				return 0 ;;
+			3)
+				record_snapshot
+				echo "[ERROR] Backup of $description incomplete: the snapshot was created, but some files could not be read (restic exit code 3)"
+				return 3 ;;
+			*)
+				echo "[ERROR] Backup of $description failed (restic exit code $rc)"
+				return $rc ;;
+		esac
 	done
 }
 
+# Backup one directory of the host ; backup_dir DIRECTORY HOSTNAME
+function backup_dir {
+	# Check if the dir to backup is mounted as a subdirectory of /root_fs inside this container
+	if [ ! -d "/root_fs$1" ] ; then
+		echo "[ERROR] Directory $1 not found. Have you mounted the root fs from your host with the following option : '-v /:/root_fs:ro' ?"
+		return 1
+	fi
+	backup_with_retry "directory $1" "" backup --host "$2" "/root_fs$1"
+}
+
+# Backup one file under another name ; backup_file FILE NAME_IN_SNAPSHOT HOSTNAME
+function backup_file {
+	backup_with_retry "$2" "$1" backup --host "$3" --stdin --stdin-filename "$2"
+}
+
+# Stop or start a container ; control_container NAME stop|start
 function control_container {
+	if [ "$2" == "stop" ] ; then
+		echo "[INFO] Stopping container $1"
+	else
+		echo "[INFO] Starting container $1"
+	fi
 	docker_api POST /containers/$1/$2
-	echo "[INFO] "$2"(p)ing container" $1
 }
 
 # Split the multiplexed output of a Docker exec without TTY (frames with an 8 byte header:
@@ -228,7 +230,9 @@ function run_backup {
 		done
 		if [[ "${dirs// /}" != "" ]] ; then
 			# Stop the container (once for all its dirs and volumes) if labelled with "napnap75.backup.stopstart"
-			stopstart=$(echo $container | jq '.Labels | has("napnap75.backup.stopstart")')
+			# (the label without a value or with any value other than false/no/0/off means yes)
+			stopstart=$(echo $container | jq -r '.Labels["napnap75.backup.stopstart"] as $v
+				| if $v == null or ($v | ascii_downcase | test("^(false|no|0|off)$")) then "false" else "true" end')
 			if [[ "$stopstart" == "true" ]] ; then
 				control_container $container_name stop
 			else
@@ -285,7 +289,7 @@ function run_backup {
 	notify_influxdb "success=$count_success,failure=$count_failure,duration=$duration,added_bytes=$added_bytes"
 	notify_graphite success=$count_success failure=$count_failure duration=$duration added_bytes=$added_bytes
 
-	echo "Remove old snapshots"
+	echo "[INFO] Removing old snapshots"
 	restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75 --prune
 }
 
@@ -318,8 +322,9 @@ if [[ "$RESTIC_REPOSITORY" = sftp:* ]] ; then
 	chmod 400 /tmp/foreign_host_key
 
 	# Initialize the SSH config file with the values provided in the environment
+	# (for all hosts: the only SSH connection of this container is the one to the repository)
 	mkdir -p /root/.ssh
-	echo "Host $SFTP_HOST" > /root/.ssh/config
+	echo "Host *" > /root/.ssh/config
 	if [[ "$SFTP_PORT" != "" ]] ; then echo "Port $SFTP_PORT" >> /root/.ssh/config ; fi
 	echo "IdentityFile /tmp/foreign_host_key" >> /root/.ssh/config
 	echo "StrictHostKeyChecking no" >> /root/.ssh/config
@@ -327,7 +332,7 @@ fi
 
 # First check the connection and the repository
 check_ok=0
-if [[ "$NO_CHECK" != "true" ]] ; then
+if ! is_true "$NO_CHECK" ; then
 	check_repository
 	check_ok=$?
 fi

@@ -40,20 +40,19 @@ Always build with `--pull`: restic is installed from the Alpine package reposito
 
 ## SFTP backup
 5. Set the `RESTIC_REPOSITORY` environment variable to the form `sftp:%USERNAME_ON_THE_REMOTE_HOST%@%NAME_OF_THE_REMOTE_HOST%:%DIRECTORY_WHERE_TO_BACKUP_ON_THE_REMOTE_HOST%`.
-6. Set the `SFTP_HOST` environment variable to the name of the remote host (the same name as in `RESTIC_REPOSITORY`, it is used for the SSH configuration).
-7. Set the `SFTP_KEY_FILE` environment variable to the name of a file (inside the container) containing the SSH key that will be used to connect to the remote host. I advise to make this key available through Docker secrets (see the compose example below).
-8. If it's not 22, set the `SFTP_PORT` environment variable to the SSH port number on the remote host.
+6. Set the `SFTP_KEY_FILE` environment variable to the name of a file (inside the container) containing the SSH key that will be used to connect to the remote host. I advise to make this key available through Docker secrets (see the compose example below).
+7. If it's not 22, set the `SFTP_PORT` environment variable to the SSH port number on the remote host.
 
 Note : the SSH host key of the remote host is not verified (`StrictHostKeyChecking no`).
 
 ## S3 backup
 5. Set the `RESTIC_REPOSITORY` environment variable to the form `s3:%URL_OF_YOUR_S3_BUCKET%`. Create the bucket before (restic retries for up to 15 minutes if it does not exist; an empty bucket is initialised automatically).
-6. Set the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` variables to your access and secret key (these values could be the absolute path of a file inside the container containing the secret, especially to use with Docker secrets).
+6. Set the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` variables to your access and secret key, or `AWS_ACCESS_KEY_ID_FILE` and `AWS_SECRET_ACCESS_KEY_FILE` to the names of files (inside the container) containing them, e.g. Docker secrets.
 
 ## Optional settings
 - `BACKUP_TIME` : daily start time of the backup in the format `HH:MM` (in the time zone `TZ`), e.g. `BACKUP_TIME=02:30`. If not set (or invalid), a random time between 0:00 and 7:00 is chosen at container start (useful if several hosts backup to the same repository).
 - `TZ` : time zone used for the backup schedule and the log output, e.g. `TZ=Europe/Berlin`.
-- `NO_CHECK=true` : skip the `restic check` of the repository at container start.
+- `NO_CHECK=true` (also `yes`, `1` or `on`) : skip the `restic check` of the repository at container start.
 
 # Usage (telling what to backup)
 On your other containers (because the Docker socket is mounted on the backup container, the script will be able to read it directly), add the following labels to tell what to backup. Multiple values are separated by **spaces** (so paths and names must not contain spaces) :
@@ -62,7 +61,7 @@ On your other containers (because the Docker socket is mounted on the backup con
 - `napnap75.backup.volumes=%VOLUME_NAME% %ANOTHER_VOLUME%` to backup Docker volumes (local driver). For a container started by Docker Compose, the volume name as written in the compose file is enough (the compose project prefix, e.g. `myproject_data` for `data`, is added automatically if needed). The data is backed up from the volume's directory on the host (e.g. `/root_fs/var/lib/docker/volumes/%VOLUME_NAME%/_data` in the snapshot).
 
 # Usage (additional functionalities)
-- If the script shall stop the container during backup, add the label `napnap75.backup.stopstart` to the container (it is stopped once for all its directories and volumes, databases are dumped while it is running). Otherwise it will remain running during backup, in case of
+- If the script shall stop the container during backup, add the label `napnap75.backup.stopstart` to the container, with no value or any value except `false`, `no`, `0` or `off` (it is stopped once for all its directories and volumes, databases are dumped while it is running). Otherwise it will remain running during backup, in case of
   modifications during the backup it may be unusable.
 - The script is able to post a message to a Slack webhook when a backup is finished or failed. Add the `SLACK_URL` environment variable with the URL of your Slack webhook.
 - The script is able to store the results of the backup to an InfluxDB (1.x) database. Add the `INFLUXDB_URL` environment variable with the write URL of your database (e.g. `http://influxdb:8086/write?db=supervision`). After each run a point of the measurement `backups` (tag `host`) with the fields `success`, `failure`, `duration` and `added_bytes` is written, if the repository is not reachable a point with the field `error_code`.
@@ -107,7 +106,6 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       - TZ=Europe/Berlin
-      - SFTP_HOST=myhost.com
       - SFTP_PORT=22
       - SFTP_KEY_FILE=/run/secrets/private.key
       - RESTIC_PASSWORD_FILE=/run/secrets/restic.password

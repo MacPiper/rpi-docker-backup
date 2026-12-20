@@ -1,11 +1,12 @@
 #!/bin/bash
+# Wrapper around restic, also used by "docker exec ... restic ..."
 
-# When used with S3
-if [[ "$AWS_ACCESS_KEY_ID" = /* && -f "$AWS_ACCESS_KEY_ID" ]] ; then
-	AWS_ACCESS_KEY_ID=$(cat $AWS_ACCESS_KEY_ID)
+# When used with S3, read the credentials from files (e.g. Docker secrets)
+if [[ -n "$AWS_ACCESS_KEY_ID_FILE" && -r "$AWS_ACCESS_KEY_ID_FILE" ]] ; then
+	export AWS_ACCESS_KEY_ID=$(cat "$AWS_ACCESS_KEY_ID_FILE")
 fi
-if [[ "$AWS_SECRET_ACCESS_KEY" = /* && -f "$AWS_SECRET_ACCESS_KEY" ]] ; then
-	AWS_SECRET_ACCESS_KEY=$(cat $AWS_SECRET_ACCESS_KEY)
+if [[ -n "$AWS_SECRET_ACCESS_KEY_FILE" && -r "$AWS_SECRET_ACCESS_KEY_FILE" ]] ; then
+	export AWS_SECRET_ACCESS_KEY=$(cat "$AWS_SECRET_ACCESS_KEY_FILE")
 fi
 
 exec /usr/bin/restic "$@"

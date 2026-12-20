@@ -47,6 +47,8 @@ jobs:
           mkdir -p backup-stopstart && echo "stopstart" > backup-stopstart/file
           docker run -d --name app.with.dots --label "napnap75.backup.dirs=$PWD/backup-stopstart" \
             --label "napnap75.backup.stopstart=true" alpine sleep infinity
+          docker run -d --name app-nostop --label "napnap75.backup.dirs=$PWD/backup-stopstart" \
+            --label "napnap75.backup.stopstart=False" alpine sleep infinity
           since=$(date +%s)
           docker run --rm --network "$NET" \
             -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
@@ -60,7 +62,29 @@ jobs:
           echo "events: $events"
           [[ "$events" == *stop*start* ]]
           [ "$(docker inspect -f '{{.State.Running}}' app.with.dots)" == "true" ]
-          docker rm -fv app.with.dots
+          grep -F "[INFO] Stopping container app.with.dots" backup.log
+          # stopstart=False: not stopped
+          nostop=$(docker events --since "$since" --until "$(date +%s)" --filter container=app-nostop --format '{{.Action}}' | tr '\n' ' ')
+          echo "events app-nostop: $nostop"
+          [[ "$nostop" != *stop* ]]
+          grep -F "[INFO] Not stopping container app-nostop" backup.log
+          grep -F "[INFO] Removing old snapshots" backup.log
+          docker rm -fv app.with.dots app-nostop
+
+      - name: Test failed backups are counted as failures and NO_CHECK
+        run: |
+          # wrong password: the check is skipped with NO_CHECK=yes, so the backup itself fails
+          set +e
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" -e "RESTIC_PASSWORD=wrong" \
+            -e "NO_CHECK=yes" --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once > failed.log 2>&1
+          set -e
+          cat failed.log
+          if grep -F "First checking the repository" failed.log; then exit 1; fi
+          grep -E "\[ERROR\] Backup of directory .*/backup failed \(restic exit code [0-9]+\)" failed.log
+          grep -E "\[INFO\] Backup finished: 0 succeeded, 1 failed" failed.log
 
       - name: Test waiting for a locked repository
         run: |
@@ -98,7 +122,7 @@ jobs:
             -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
             "$IMAGE" /bin/docker-backup.sh run-once | tee volumes.log
           grep -F "[ERROR] Volume missing-vol of container app-plain-vol not found" volumes.log
-          grep -F "[INFO] stop(p)ing container app-compose-vol" volumes.log
+          grep -F "[INFO] Stopping container app-compose-vol" volumes.log
           # the files of both volumes are in the repository
           for v in ci-plain-vol:plain-volume ciproj_data:compose-volume ; do
             mp=$(docker volume inspect -f '{{.Mountpoint}}' "${v%%:*}")
@@ -245,7 +269,7 @@ jobs:
               -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
               -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
               "$IMAGE" /bin/docker-backup.sh run-once | tee database.log
-            ! grep -F "[ERROR]" database.log
+            if grep -F "[ERROR]" database.log; then exit 1; fi
             # get the dump back from the repository: valid gzip, no TTY line endings, restorable
             docker run --rm \
               -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
@@ -276,7 +300,7 @@ jobs:
             -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
             "$IMAGE" /bin/docker-backup.sh run-once | tee multi.log
           docker rm -fv app-multi
-          ! grep -F "[ERROR]" multi.log
+          if grep -F "[ERROR]" multi.log; then exit 1; fi
           # restore both directories and compare them with the originals
           mkdir -p restore
           for d in a b ; do
@@ -337,12 +361,12 @@ jobs:
           docker run --rm --network "$NET" \
             -e "RESTIC_REPOSITORY=s3:http://s3-test-server:7070/cibucket" \
             -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
-            -v "$PWD/s3_key:/run/s3_key:ro" -e "AWS_ACCESS_KEY_ID=/run/s3_key" \
-            -v "$PWD/s3_secret:/run/s3_secret:ro" -e "AWS_SECRET_ACCESS_KEY=/run/s3_secret" \
+            -v "$PWD/s3_key:/run/s3_key:ro" -e "AWS_ACCESS_KEY_ID_FILE=/run/s3_key" \
+            -v "$PWD/s3_secret:/run/s3_secret:ro" -e "AWS_SECRET_ACCESS_KEY_FILE=/run/s3_secret" \
             --label "napnap75.backup.dirs=$PWD/backup" \
             -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
             "$IMAGE" /bin/docker-backup.sh run-once | tee s3.log
-          ! grep -F "[ERROR]" s3.log
+          if grep -F "[ERROR]" s3.log; then exit 1; fi
           grep -E "^snapshot [0-9a-f]+ saved" s3.log
           docker rm -fv s3-test-server
 
@@ -357,7 +381,7 @@ jobs:
             -e "RESTIC_REPOSITORY=sftp:foo@sftp-test-server:/upload/restic" \
             -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
             -v "$PWD/id_sftp:/root/private-key:ro" -e "SFTP_KEY_FILE=/root/private-key" \
-            -e "SFTP_HOST=sftp-test-server" -e "SFTP_PORT=22" \
+            -e "SFTP_PORT=22" \
             --name docker-backup-sftp --label "napnap75.backup.dirs=$PWD/backup" \
             -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
             "$IMAGE" /bin/docker-backup.sh run-once
@@ -366,6 +390,6 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          docker rm -fv lock-holder app-multi slack-mock s3-test-server app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb graphite db-test sftp-test-server || true
+          docker rm -fv lock-holder app-multi app-nostop slack-mock s3-test-server app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb graphite db-test sftp-test-server || true
           docker network rm "$NET" || true
           docker volume rm ci-plain-vol ciproj_data || true
