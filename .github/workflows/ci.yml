@@ -356,7 +356,7 @@ jobs:
           docker run --rm --network "$NET" \
             -e "RESTIC_REPOSITORY=sftp:foo@sftp-test-server:/upload/restic" \
             -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
-            -v "$PWD/id_sftp:/root/private-key:ro" -e "SFTP_KEY=/root/private-key" \
+            -v "$PWD/id_sftp:/root/private-key:ro" -e "SFTP_KEY_FILE=/root/private-key" \
             -e "SFTP_HOST=sftp-test-server" -e "SFTP_PORT=22" \
             --name docker-backup-sftp --label "napnap75.backup.dirs=$PWD/backup" \
             -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \

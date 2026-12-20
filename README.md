@@ -41,7 +41,7 @@ Always build with `--pull`: restic is installed from the Alpine package reposito
 ## SFTP backup
 5. Set the `RESTIC_REPOSITORY` environment variable to the form `sftp:%USERNAME_ON_THE_REMOTE_HOST%@%NAME_OF_THE_REMOTE_HOST%:%DIRECTORY_WHERE_TO_BACKUP_ON_THE_REMOTE_HOST%`.
 6. Set the `SFTP_HOST` environment variable to the name of the remote host (the same name as in `RESTIC_REPOSITORY`, it is used for the SSH configuration).
-7. Set the `SFTP_KEY` environment variable to the name of a file (inside the container) containing the SSH key that will be used to connect to the remote host. I advise to make this key available through Docker secrets (see the compose example below).
+7. Set the `SFTP_KEY_FILE` environment variable to the name of a file (inside the container) containing the SSH key that will be used to connect to the remote host. I advise to make this key available through Docker secrets (see the compose example below).
 8. If it's not 22, set the `SFTP_PORT` environment variable to the SSH port number on the remote host.
 
 Note : the SSH host key of the remote host is not verified (`StrictHostKeyChecking no`).
@@ -109,7 +109,7 @@ services:
       - TZ=Europe/Berlin
       - SFTP_HOST=myhost.com
       - SFTP_PORT=22
-      - SFTP_KEY=/run/secrets/private.key
+      - SFTP_KEY_FILE=/run/secrets/private.key
       - RESTIC_PASSWORD_FILE=/run/secrets/restic.password
       - RESTIC_REPOSITORY=sftp:myuser@myhost.com:restic
       - SLACK_URL=https://hooks.slack.com/services/ABCDE/FGHIJ/KLMNOPQRSTUVWXYZ

@@ -311,15 +311,17 @@ fi
 # When used with SFTP set the SSH configuration file
 if [[ "$RESTIC_REPOSITORY" = sftp:* ]] ; then
 	# Copy the key and make it readable only by the current user to meet SSH security requirements
-	cp $SFTP_KEY /tmp/foreign_host_key
+	if [ ! -r "$SFTP_KEY_FILE" ] ; then
+		echo "[ERROR] SSH key file '$SFTP_KEY_FILE' (SFTP_KEY_FILE) not found or not readable"
+	fi
+	cp "$SFTP_KEY_FILE" /tmp/foreign_host_key
 	chmod 400 /tmp/foreign_host_key
-	SFTP_KEY=/tmp/foreign_host_key
 
 	# Initialize the SSH config file with the values provided in the environment
 	mkdir -p /root/.ssh
 	echo "Host $SFTP_HOST" > /root/.ssh/config
 	if [[ "$SFTP_PORT" != "" ]] ; then echo "Port $SFTP_PORT" >> /root/.ssh/config ; fi
-	echo "IdentityFile $SFTP_KEY" >> /root/.ssh/config
+	echo "IdentityFile /tmp/foreign_host_key" >> /root/.ssh/config
 	echo "StrictHostKeyChecking no" >> /root/.ssh/config
 fi
 
