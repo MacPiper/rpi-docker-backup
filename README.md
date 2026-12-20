@@ -19,9 +19,11 @@ After each backup run, old snapshots are removed with `restic forget --keep-dail
 # Build
 There is no published image for this fork, build it yourself (on the machine where it shall run, or with `docker buildx build --platform ...` for another architecture) :
 ```
-docker build -t rpi-docker-backup .
+docker build --pull -t rpi-docker-backup .
 ```
-Or use the provided `docker-compose.yml` together with a `.env` file (see `sample.env`) : `docker compose up -d --build`.
+Or use the provided `docker-compose.yml` together with a `.env` file (see `sample.env`) : `docker compose build --pull && docker compose up -d` (or `make update`).
+
+Always build with `--pull`: restic is installed from the Alpine package repository, without `--pull` an outdated cached `alpine:latest` image would be used and could install an older restic version. Check the version with `docker exec %NAME_OF_YOUR_CONTAINER% restic version` before and after an update.
 
 # Usage (installation)
 ## Common rules
@@ -123,6 +125,6 @@ secrets:
 ```
 
 # Development
-- `make build` builds the image, `make test-local` runs a backup against a test repository in `/tmp/restic_repo`, `make clean` removes the test files.
+- `make build` builds the image, `make update` rebuilds the image with the current base image and restarts the container, `make test-local` runs a backup against a test repository in `/tmp/restic_repo`, `make clean` removes the test files.
 - `make shell` opens a bash in the container with the configuration from `docker-compose.yml`/`.env` (instead of starting the backup loop), `make debug-once` runs a single backup with trace output (`bash -x`).
 - The GitHub Actions workflow (`.github/workflows/ci.yml`) builds the image and tests backups to a local, SFTP and S3 repository, of directories (restored and compared), volumes and MariaDB/MySQL databases (restored), stop/start of containers, the scheduled start time, waiting for a locked repository, error cases and the Slack/InfluxDB/Graphite notifications.

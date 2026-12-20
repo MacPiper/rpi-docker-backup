@@ -1,5 +1,10 @@
 build:
-	docker build -t napnap75/rpi-docker-backup:dev .
+	docker build --pull -t napnap75/rpi-docker-backup:dev .
+
+# Rebuild with the current Alpine base image (and its restic) and restart the backup container
+update:
+	docker compose build --pull
+	docker compose up -d
 
 test-init:
 	echo "1234567890" > restic_pass
