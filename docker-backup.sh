@@ -229,7 +229,9 @@ function run_backup {
 	# Backup the extra directories of the host which do not belong to a container (BACKUP_EXTRA_DIRS)
 	for dir_name in $BACKUP_EXTRA_DIRS ; do
 		echo "[INFO] Backing up extra dir $dir_name"
-		count backup_dir "$dir_name" "$1" "type=dir"
+		# tagged with the name of the directory (like container=), e.g. extra=env-files
+		extra_name=$(basename "$dir_name")
+		count backup_dir "$dir_name" "$1" "extra=${extra_name//,/_},type=dir"
 	done
 
 	# List all the containers
@@ -581,7 +583,7 @@ function cmd_browse {
 		rc=$?
 	else
 		echo "[INFO] The repository is mounted at /mnt/restic. Each snapshot contains one directory, volume or database"
-		echo "       dump: ids/ID/... (IDs from the list command), hosts/HOST/TIME/..., tags/container=NAME/TIME/..."
+		echo "       dump: ids/ID/... (IDs from the list command), hosts/HOST/TIME/..., tags/container=NAME/TIME/..., tags/extra=NAME/TIME/..."
 		echo "       The root fs of the host is /root_fs (to copy files back). Exit the shell to unmount."
 		(cd /mnt/restic && bash -i)
 	fi

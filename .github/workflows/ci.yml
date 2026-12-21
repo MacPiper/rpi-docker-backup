@@ -153,6 +153,7 @@ jobs:
           jq -e --arg p "/root_fs$PWD/rdata" '.[] | select(.paths[0] == $p) | .tags | index("container=app-restore") and index("type=dir")' rsnap.json
           jq -e '.[] | select(.paths[0] | endswith("/volumes/rproj_vol/_data")) | .tags
             | index("type=volume") and index("volume=rproj_vol") and index("compose_project=rproj") and index("compose_volume=vol")' rsnap.json
+          jq -e --arg p "/root_fs$PWD/extra" '.[] | select(.paths[0] == $p) | .tags | index("extra=extra") and index("type=dir")' rsnap.json
           first=$(jq -r --arg p "/root_fs$PWD/rdata" '.[] | select(.paths[0] == $p) | .short_id' rsnap.json)
           # second state
           echo v2 > rdata/file && echo added > rdata/added
@@ -209,7 +210,7 @@ jobs:
           docker volume rm rproj_vol
           # browse: the repository is mounted with FUSE
           "${RUN[@]}" -v /:/root_fs:ro --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:unconfined \
-            "$IMAGE" /bin/docker-backup.sh browse sh -c "ls /mnt/restic/ids/$first/root_fs$PWD/rdata; ls /mnt/restic/tags" | tee browse.log
+            "$IMAGE" /bin/docker-backup.sh browse sh -c "ls /mnt/restic/ids/$first/root_fs$PWD/rdata; ls /mnt/restic/tags; ls /mnt/restic/tags/extra=extra/*/root_fs$PWD/extra/file" | tee browse.log
           grep -x file browse.log
           grep -x "container=app-restore" browse.log
 
