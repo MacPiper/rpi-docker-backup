@@ -13,7 +13,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build image
         run: docker build -t "$IMAGE" .
@@ -375,6 +375,53 @@ jobs:
               -v /var/run/docker.sock:/var/run/docker.sock -v /:/root_fs \
               "$IMAGE" /bin/docker-backup.sh restore-db db-test citest --target "$sqldir"
             grep -q "CREATE DATABASE" "$sqldir/db-test—citest.sql"
+            docker rm -fv db-test
+            echo "::endgroup::"
+          done
+
+      - name: Test database backups (PostgreSQL versions)
+        run: |
+          pw='Sec ret!pw$1"x'
+          printf '%s' "$pw" > pgpass
+          RUN=(docker run --rm -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo"
+               -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock)
+          for case in "postgres:16 postgres POSTGRES_PASSWORD" "postgres:17-alpine ciuser POSTGRES_PASSWORD_FILE" \
+                      "postgres:latest ciuser POSTGRES_PASSWORD" ; do
+            set -- $case ; image=$1 ; user=$2 ; var=$3
+            echo "::group::$image as $user with $var"
+            if [[ "$var" == *_FILE ]] ; then
+              envargs=(-e "$var=/run/pgpass" -v "$PWD/pgpass:/run/pgpass:ro")
+            else
+              envargs=(-e "$var=$pw")
+            fi
+            docker run -d --name db-test "${envargs[@]}" -e "POSTGRES_USER=$user" -e POSTGRES_DB=citest \
+              --label "napnap75.backup.databases=citest" "$image"
+            sql() { docker exec -i db-test psql -X -q -v ON_ERROR_STOP=1 -U "$user" "$@"; }
+            # wait until the temporary init server is gone and the final server is ready
+            for i in $(seq 120); do
+              docker logs db-test 2>&1 | grep -q "init process complete" && docker exec db-test pg_isready -U "$user" >/dev/null 2>&1 && break
+              sleep 1
+            done
+            sql -d citest -c "CREATE TABLE t (id serial PRIMARY KEY, v text); INSERT INTO t (v) VALUES (E'first line\nsecond line äöü \\\\ ''x''');"
+            expected=$(sql -d citest -tA -c "SELECT v FROM t")
+            "${RUN[@]}" -v /:/root_fs:ro "$IMAGE" /bin/docker-backup.sh run-once | tee database.log
+            if grep -F "[ERROR]" database.log; then exit 1; fi
+            "${RUN[@]}" "$IMAGE" restic dump --path "/db-test—citest.sql.gz" latest "/db-test—citest.sql.gz" | gunzip > dump.sql
+            grep -q "PostgreSQL database dump" dump.sql
+            grep -q "DROP TABLE IF EXISTS public.t;" dump.sql
+            # restore-db into a missing database: it is created
+            sql -d postgres -c "DROP DATABASE citest"
+            "${RUN[@]}" "$IMAGE" /bin/docker-backup.sh restore-db db-test citest | tee restore.log
+            grep -F "Creating database citest" restore.log
+            [ "$(sql -d citest -tA -c "SELECT v FROM t")" == "$expected" ]
+            # restore-db into the existing database: changed and added rows are replaced, the sequence is restored
+            sql -d citest -c "UPDATE t SET v = 'changed'; INSERT INTO t (v) VALUES ('added'); CREATE TABLE other (x int);"
+            "${RUN[@]}" "$IMAGE" /bin/docker-backup.sh restore-db db-test citest
+            [ "$(sql -d citest -tA -c "SELECT count(*) || ' ' || max(v) FROM t")" == "1 $expected" ]
+            [ "$(sql -d citest -tA -c "SELECT nextval('t_id_seq')")" == "2" ]
+            # restore-db --target: the SQL file only
+            "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-db db-test citest --target "$PWD/pgsql"
+            grep -q "DROP TABLE IF EXISTS public.t;" "$PWD/pgsql/db-test—citest.sql"
             docker rm -fv db-test
             echo "::endgroup::"
           done

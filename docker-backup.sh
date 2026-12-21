@@ -163,31 +163,59 @@ function docker_demux {
 	done
 }
 
-# Scripts run inside a MySQL/MariaDB container (with sh -c) to dump or restore a database as root.
-# The root password is taken from the container's environment (MARIADB_ROOT_PASSWORD, MYSQL_ROOT_PASSWORD
-# or the *_FILE variants), the MariaDB tools are used if available, the MySQL tools otherwise.
-DB_PASSWORD_SCRIPT='pw="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"
-pwfile="${MARIADB_ROOT_PASSWORD_FILE:-$MYSQL_ROOT_PASSWORD_FILE}"
+# Scripts run inside a database container (with sh -c) to dump or restore a database.
+# PostgreSQL (if pg_dump is available): as POSTGRES_USER (default postgres) over the local socket, the password
+# is taken from POSTGRES_PASSWORD or POSTGRES_PASSWORD_FILE if needed.
+# MySQL/MariaDB: as root, the password is taken from MARIADB_ROOT_PASSWORD, MYSQL_ROOT_PASSWORD or the *_FILE
+# variants, the MariaDB tools are used if available, the MySQL tools otherwise.
+DB_ENV_SCRIPT=$(cat <<'EOF'
+if command -v pg_dump > /dev/null 2>&1 ; then
+	engine=postgresql
+	export PGUSER="${POSTGRES_USER:-postgres}"
+	pw="$POSTGRES_PASSWORD" ; pwfile="$POSTGRES_PASSWORD_FILE"
+else
+	engine=mysql
+	pw="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}" ; pwfile="${MARIADB_ROOT_PASSWORD_FILE:-$MYSQL_ROOT_PASSWORD_FILE}"
+fi
 if [ -z "$pw" ] && [ -n "$pwfile" ] && [ -r "$pwfile" ] ; then pw=$(cat "$pwfile") ; fi
-if [ -n "$pw" ] ; then export MYSQL_PWD="$pw" ; fi
-'
-# Dump the database $1 to stdout (MySQL: without GTIDs, so that the dump can be restored into any server)
-DUMP_SCRIPT="$DB_PASSWORD_SCRIPT"'if command -v mariadb-dump > /dev/null 2>&1 ; then dump=mariadb-dump ; else dump=mysqldump ; fi
+if [ -n "$pw" ] ; then export PGPASSWORD="$pw" MYSQL_PWD="$pw" ; fi
+EOF
+)
+# Dump the database $1 to stdout. PostgreSQL: with DROP ... IF EXISTS before each object, so that it can be restored
+# into an existing database. MySQL: with CREATE DATABASE, without GTIDs, so that it can be restored into any server.
+DUMP_SCRIPT="$DB_ENV_SCRIPT"$'\n'$(cat <<'EOF'
+if [ "$engine" = postgresql ] ; then exec pg_dump -w --clean --if-exists "$1" ; fi
+if command -v mariadb-dump > /dev/null 2>&1 ; then dump=mariadb-dump ; else dump=mysqldump ; fi
 if $dump --help 2> /dev/null | grep -q -- "--set-gtid-purged" ; then gtid=--set-gtid-purged=OFF ; fi
-exec $dump -uroot $gtid --databases "$1"'
-# Run the SQL file $1 and delete it
-RESTORE_SCRIPT="$DB_PASSWORD_SCRIPT"'if command -v mariadb > /dev/null 2>&1 ; then cli=mariadb ; else cli=mysql ; fi
-$cli -uroot < "$1"
+exec $dump -uroot $gtid --databases "$1"
+EOF
+)
+# Run the SQL file $1 for the database $2 and delete the file. PostgreSQL: the database is created if missing,
+# the file is run in a single transaction which stops at the first error (nothing is changed then).
+RESTORE_SCRIPT="$DB_ENV_SCRIPT"$'\n'$(cat <<'EOF'
+if [ "$engine" = postgresql ] ; then
+	exists=$(echo "SELECT 1 FROM pg_database WHERE datname = :'db'" | psql -w -X -tA -d postgres -v db="$2")
+	if [ "$exists" != "1" ] ; then
+		echo "Creating database $2"
+		createdb -w "$2" || { rm -f "$1" ; exit 1 ; }
+	fi
+	psql -w -X -q -o /dev/null -v ON_ERROR_STOP=1 --single-transaction -d "$2" -f "$1"
+else
+	if command -v mariadb > /dev/null 2>&1 ; then cli=mariadb ; else cli=mysql ; fi
+	$cli -uroot < "$1"
+fi
 rc=$?
 rm -f "$1"
-exit $rc'
+exit $rc
+EOF
+)
 
 # Create an exec running a script with sh -c in a container and print its id (run it with exec_output)
-# create_exec CONTAINER SCRIPT [ARGUMENT]
+# create_exec CONTAINER SCRIPT [ARGUMENT...]
 function create_exec {
 	local request
-	request=$(jq -nc --arg script "$2" --arg arg "$3" \
-		'{AttachStdout:true, AttachStderr:true, Tty:false, Cmd:["sh", "-c", $script, "sh", $arg]}')
+	request=$(jq -nc --arg script "$2" \
+		'{AttachStdout:true, AttachStderr:true, Tty:false, Cmd:(["sh", "-c", $script, "sh"] + $ARGS.positional)}' --args "${@:3}")
 	docker_api POST "/containers/$1/exec" -H "Content-Type: application/json" -d "$request" | jq -r '.Id // empty'
 }
 
@@ -550,7 +578,7 @@ function cmd_restore_db {
 		echo "[ERROR] Unable to copy the database dump into container $container (HTTP status $code)"
 		return 1
 	fi
-	exec_id=$(create_exec "$container_id" "$RESTORE_SCRIPT" /tmp/restore.sql)
+	exec_id=$(create_exec "$container_id" "$RESTORE_SCRIPT" /tmp/restore.sql "$database")
 	exec_output "$exec_id"
 	exit_code=$(docker_api GET "/exec/$exec_id/json" | jq -r '.ExitCode // empty')
 	if [[ "$exit_code" != "0" ]] ; then
