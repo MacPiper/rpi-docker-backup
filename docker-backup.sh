@@ -121,14 +121,31 @@ function backup_with_retry {
 	done
 }
 
-# Backup one directory of the host ; backup_dir DIRECTORY HOSTNAME TAGS (comma separated)
+# Escape the wildcards of a path, to use it in an exclude pattern of restic ; escape_pattern PATH
+function escape_pattern {
+	printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'
+}
+
+# Backup one directory of the host ; backup_dir DIRECTORY HOSTNAME TAGS [EXCLUDE_PATTERN...] (tags comma separated,
+# patterns relative to the directory, with a leading ! to include files again which are excluded by a previous pattern)
 function backup_dir {
+	local dir=$1 host=$2 tags=$3 prefix pattern not excludes=()
+	shift 3
 	# Check if the dir to backup is mounted as a subdirectory of /root_fs inside this container
-	if [ ! -d "/root_fs$1" ] ; then
-		echo "[ERROR] Directory $1 not found. Have you mounted the root fs from your host with the following option : '-v /:/root_fs:ro' ?"
+	if [ ! -d "/root_fs$dir" ] ; then
+		echo "[ERROR] Directory $dir not found. Have you mounted the root fs from your host with the following option : '-v /:/root_fs:ro' ?"
 		return 1
 	fi
-	backup_with_retry "directory $1" "" backup --host "$2" --tag "$3" "/root_fs$1"
+	# Anchor the patterns to the directory, otherwise restic applies them at any depth
+	prefix=$(escape_pattern "/root_fs${dir%/}")
+	for pattern in "$@" ; do
+		not=""
+		if [[ "$pattern" == "!"* ]] ; then not="!" ; pattern=${pattern:1} ; fi
+		pattern=${pattern#./} ; pattern=${pattern#/} ; pattern=${pattern%/}
+		if [[ "$pattern" != "" ]] ; then excludes+=(--exclude "$not$prefix/$pattern") ; fi
+	done
+	if [ ${#excludes[@]} -gt 0 ] ; then tags+=",excludes=yes" ; fi
+	backup_with_retry "directory $dir" "" backup --host "$host" --tag "$tags" "${excludes[@]}" "/root_fs$dir"
 }
 
 # Backup one file under another name ; backup_file FILE NAME_IN_SNAPSHOT HOSTNAME TAGS (comma separated)
@@ -302,9 +319,11 @@ function run_backup {
 			else
 				echo "[INFO] Not stopping container $container_name"
 			fi
+			# The patterns labelled with "napnap75.backup.exclude" (read into an array: they must not be expanded by the shell)
+			read -r -d '' -a exclude_patterns < <(echo "$container" | jq -r '.Labels["napnap75.backup.exclude"] // empty')
 			for entry in "${entries[@]}" ; do
-				echo "[INFO] Backing up dir ${entry%%|*} for container $container_name"
-				count backup_dir "${entry%%|*}" "$1" "${entry#*|}"
+				echo "[INFO] Backing up dir ${entry%%|*} for container $container_name${exclude_patterns[*]:+ (excluding ${exclude_patterns[*]})}"
+				count backup_dir "${entry%%|*}" "$1" "${entry#*|}" "${exclude_patterns[@]}"
 			done
 			if [[ "$stopstart" == "true" ]] ; then
 				control_container "$container_name" start
@@ -439,14 +458,40 @@ function containers_using {
 	fi
 }
 
-# Restore a snapshot folder to a directory, deleting the files which are not in the snapshot when in place,
-# with the containers using it stopped ; restore_folder SNAPSHOT_ID FOLDER TARGET_DIR IN_PLACE CONTAINERS...
+# Print the exclude patterns a snapshot was created with, one per line, relative to its folder (with a leading /)
+# snapshot_excludes SNAPSHOT_ID FOLDER
+function snapshot_excludes {
+	local list prefix pattern not
+	list=$(restic snapshots --json "$1" | jq -er 'if length == 1 then (.[0].excludes // [] | join("\n")) else error("snapshot not found") end') || return 1
+	prefix=$(escape_pattern "$2")
+	while read -r pattern ; do
+		not=""
+		if [[ "$pattern" == "!"* ]] ; then not="!" ; pattern=${pattern:1} ; fi
+		if [[ "$pattern" != "" ]] ; then echo "$not${pattern#"$prefix"}" ; fi
+	done <<< "$list"
+}
+
+# Restore a snapshot folder to a directory, deleting the files which are not in the snapshot when in place
+# (except those which were excluded from the backup), with the containers using it stopped ; restore_folder SNAPSHOT_ID FOLDER TARGET_DIR IN_PLACE CONTAINERS...
 function restore_folder {
-	local id=$1 folder=$2 target=$3 in_place=$4 rc container meta
+	local id=$1 folder=$2 target=$3 in_place=$4 rc container meta patterns pattern excludes=()
 	shift 4
+	if $in_place ; then
+		# Without these patterns restic would delete the excluded files (e.g. the data directory of a database)
+		if ! patterns=$(snapshot_excludes "$id" "$folder") ; then
+			echo "[ERROR] Unable to read the exclude patterns of snapshot ${id:0:8}, nothing restored"
+			return 1
+		fi
+		while read -r pattern ; do
+			if [[ "$pattern" != "" ]] ; then excludes+=(--exclude "$pattern") ; fi
+		done <<< "$patterns"
+		if [ ${#excludes[@]} -gt 0 ] ; then
+			echo "[INFO] Excluded from the backup, left unchanged: ${patterns//$'\n'/ }"
+		fi
+	fi
 	for container in "$@" ; do control_container "$container" stop ; done
 	if $in_place ; then
-		restic restore "$id:$folder" --target "/root_fs$target" --delete
+		restic restore "$id:$folder" --target "/root_fs$target" --delete "${excludes[@]}"
 	else
 		restic restore "$id:$folder" --target "/root_fs$target"
 	fi
@@ -479,7 +524,8 @@ function cmd_list {
 			else ["db", ($p | ltrimstr("/") | rtrimstr(".sql.gz") | sub("—"; " "))] end) as [$type, $name]
 		| ((.tags // []) | map(select(startswith("container=")) | ltrimstr("container=")) | first // "") as $c
 		| [$type, (.time[0:16] | sub("T"; " ")), .short_id, .hostname,
-			$name + (if $c != "" and $type != "db" then "  (container \($c))" else "" end)] | @tsv' \
+			$name + (if $c != "" and $type != "db" then "  (container \($c))" else "" end)
+				+ (if (.excludes // []) != [] then "  (with excludes)" else "" end)] | @tsv' \
 	| while IFS=$'\t' read -r type time id host name ; do
 		printf "%-6s  %-16s  %-8s  %-12s  %s\n" "$type" "$time" "$id" "$host" "$name"
 	done
@@ -487,7 +533,7 @@ function cmd_list {
 
 function cmd_restore_dir {
 	parse_options "$@" || return 1
-	local dir=${ARGS[0]%/} target found containers=()
+	local dir=${ARGS[0]%/} target found patterns containers=()
 	if [ ${#ARGS[@]} -ne 1 ] || [[ "$dir" != /?* ]] ; then usage ; return 1 ; fi
 	check_root_fs_writable || return 1
 	found=$(find_snapshot exact "/root_fs$dir" "directory $dir") || return 1
@@ -501,7 +547,12 @@ function cmd_restore_dir {
 	echo "[INFO] Restoring directory $dir from snapshot ${found:0:8} to $target"
 	restore_folder "${found%% *}" "${found#* }" "$target" $OPT_IN_PLACE "${containers[@]}" || return 1
 	echo "[INFO] Directory $dir restored to $target"
-	if ! $OPT_IN_PLACE && ls "/root_fs$target" | grep -q -E '^(docker-)?compose\.ya?ml$' ; then
+	if $OPT_IN_PLACE ; then return 0 ; fi
+	patterns=$(snapshot_excludes "${found%% *}" "${found#* }")
+	if [[ "$patterns" != "" ]] ; then
+		echo "[WARNING] The copy is not complete, excluded from the backup: ${patterns//$'\n'/ }"
+		echo "          Do not replace the original by it. Use --in-place, which leaves the excluded files unchanged."
+	elif ls "/root_fs$target" | grep -q -E '^(docker-)?compose\.ya?ml$' ; then
 		echo "[INFO] To replace the original by the restored copy (named volumes are not restored by this):"
 		echo "       cd $dir && docker compose down && cd .. && mv $dir $dir-old && mv $target $dir && cd $dir && docker compose up -d"
 	fi

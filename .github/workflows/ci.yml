@@ -214,6 +214,55 @@ jobs:
           grep -x file browse.log
           grep -x "container=app-restore" browse.log
 
+      - name: Test excludes (napnap75.backup.exclude)
+        run: |
+          RUN=(docker run --rm -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo"
+               -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock)
+          # an application directory like immich (with wildcards in its name), and a volume
+          d="$PWD/ex[1]app"
+          mkdir -p "$d"/{postgres/base,library/thumbs/u1,library/upload/library/thumbs,library/upload/postgres}
+          echo v1 > "$d/compose.yml"
+          touch "$d"/{postgres/base/1,library/thumbs/.immich,library/thumbs/u1/t,library/upload/library/thumbs/deep,library/upload/postgres/deep}
+          docker volume create ci-ex-vol
+          docker run --rm -v ci-ex-vol:/v alpine sh -c 'mkdir /v/postgres && touch /v/postgres/x /v/keep'
+          docker run -d --name app-exclude -v ci-ex-vol:/v --label "napnap75.backup.dirs=$d" --label "napnap75.backup.volumes=ci-ex-vol" \
+            --label "napnap75.backup.exclude=postgres library/thumbs/* !library/thumbs/.immich" alpine sleep infinity
+          "${RUN[@]}" -v /:/root_fs:ro "$IMAGE" /bin/docker-backup.sh run-once | tee exclude.log
+          if grep -F "[ERROR]" exclude.log; then exit 1; fi
+          # directory: excluded at the top only, the exception is included
+          "${RUN[@]}" "$IMAGE" restic snapshots --json --tag container=app-exclude,type=dir,excludes=yes > exsnap.json
+          id=$(jq -er '.[0].id' exsnap.json)
+          "${RUN[@]}" "$IMAGE" restic ls "$id" > exls.log
+          for f in compose.yml library/thumbs/.immich library/upload/library/thumbs/deep library/upload/postgres/deep ; do
+            grep -xF "/root_fs$d/$f" exls.log
+          done
+          for f in postgres library/thumbs/u1 ; do
+            if grep -xF "/root_fs$d/$f" exls.log; then echo "$f not excluded"; exit 1; fi
+          done
+          # volume
+          id=$("${RUN[@]}" "$IMAGE" restic snapshots --json --tag container=app-exclude,type=volume | jq -er '.[0].id')
+          "${RUN[@]}" "$IMAGE" restic ls "$id" > exvol.log
+          grep "/_data/keep$" exvol.log
+          if grep "/_data/postgres" exvol.log; then exit 1; fi
+          "${RUN[@]}" "$IMAGE" /bin/docker-backup.sh list | grep -F "$d  (container app-exclude)  (with excludes)"
+          # restore in place: added files are deleted, the excluded files are kept
+          echo v2 > "$d/compose.yml" && touch "$d/added"
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-dir "$d" --in-place | tee exrestore.log
+          grep -F "left unchanged: /postgres /library/thumbs/* !/library/thumbs/.immich" exrestore.log
+          [ "$(cat "$d/compose.yml")" == "v1" ]
+          [ ! -e "$d/added" ]
+          [ -f "$d/postgres/base/1" ]
+          [ -f "$d/library/thumbs/u1/t" ]
+          docker run --rm -v ci-ex-vol:/v alpine touch /v/added
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-volume ci-ex-vol
+          docker run --rm -v ci-ex-vol:/v alpine sh -c '[ -f /v/keep ] && [ -f /v/postgres/x ] && [ ! -e /v/added ]'
+          # restore to a copy: warns instead of proposing to replace the original
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-dir "$d" | tee excopy.log
+          grep -F "[WARNING] The copy is not complete" excopy.log
+          if grep -F "To replace the original" excopy.log; then exit 1; fi
+          docker rm -fv app-exclude
+          docker volume rm ci-ex-vol
+
       - name: Test scheduled backup with BACKUP_TIME
         run: |
           # start time one minute from now in the container's time zone
@@ -528,6 +577,6 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          docker rm -fv lock-holder app-multi app-nostop app-restore slack-mock s3-test-server app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb graphite db-test sftp-test-server || true
+          docker rm -fv lock-holder app-multi app-nostop app-restore app-exclude slack-mock s3-test-server app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb graphite db-test sftp-test-server || true
           docker network rm "$NET" || true
-          docker volume rm ci-plain-vol ciproj_data rproj_vol || true
+          docker volume rm ci-plain-vol ciproj_data rproj_vol ci-ex-vol || true
