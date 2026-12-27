@@ -401,7 +401,7 @@ Usage: docker-backup.sh [run-once]   run the backup every day (or once)
        docker-backup.sh restore-volume VOLUME [--target DIRECTORY] [--snapshot ID] [--host HOST]
            restore a volume in place (created if missing) or its files to a directory
        docker-backup.sh restore-db CONTAINER DATABASE [--from CONTAINER] [--target DIRECTORY] [--snapshot ID] [--host HOST]
-           restore a MySQL/MariaDB dump into the running container, or write the SQL file to a directory
+           restore a PostgreSQL, MySQL or MariaDB dump into the running container, or write the SQL file to a directory
        docker-backup.sh browse [COMMAND...]
            mount the repository at /mnt/restic and open a shell there (or run COMMAND)
 Directories are paths on the Docker host. Without --snapshot the latest snapshot of the host is used
