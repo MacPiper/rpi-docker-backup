@@ -263,6 +263,37 @@ jobs:
           docker rm -fv app-exclude
           docker volume rm ci-ex-vol
 
+      - name: Test removal of old snapshots (BACKUP_KEEP, only of this host)
+        run: |
+          mkdir -p keep_repo backup-keep && echo "keep" > backup-keep/file
+          host=$(docker info --format '{{.Name}}')
+          opts=(--rm -v "$PWD/keep_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo"
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass"
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro)
+          # 5 daily snapshots of this host and of another host in the same repository
+          docker run "${opts[@]}" -e "HOST=$host" -e "DIR=/root_fs$PWD/backup-keep" "$IMAGE" bash -ec '
+            restic init
+            for h in "$HOST" other-host ; do for d in 1 2 3 4 5 ; do
+              restic backup -q --host "$h" --time "2020-03-0$d 12:00:00" "$DIR"
+            done ; done'
+          count() { docker run "${opts[@]}" "$IMAGE" restic snapshots --json --host "$1" | jq length ; }
+          [ "$(count "$host") $(count other-host)" == "5 5" ]
+          run() { docker run "${opts[@]}" -e "BACKUP_EXTRA_DIRS=$PWD/backup-keep" "$@" "$IMAGE" /bin/docker-backup.sh run-once > keep.log 2>&1 || true ; cat keep.log ; }
+          # invalid values: the backup runs, nothing is removed
+          run -e "BACKUP_KEEP=--host other-host --keep-last 1"
+          [ "$(grep -cF "[ERROR] Invalid BACKUP_KEEP" keep.log)" == 2 ]
+          grep -F "[INFO] Backup finished: 1 succeeded, 0 failed" keep.log
+          run -e "BACKUP_KEEP=--keep-dayly 1"
+          grep -F "[ERROR] Unable to remove old snapshots" keep.log
+          [ "$(count "$host") $(count other-host)" == "7 5" ]
+          # default (also if set to an empty value by the compose file): the 5 daily snapshots and the latest of today are kept
+          run -e "BACKUP_KEEP="
+          grep -F "[INFO] Removing old snapshots of host $host (--keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75)" keep.log
+          [ "$(count "$host") $(count other-host)" == "6 5" ]
+          # own policy: only the snapshots of this host are removed
+          run -e "BACKUP_KEEP=--keep-last 2"
+          [ "$(count "$host") $(count other-host)" == "2 5" ]
+
       - name: Test scheduled backup with BACKUP_TIME
         run: |
           # start time one minute from now in the container's time zone

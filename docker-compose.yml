@@ -20,6 +20,7 @@ services:
       - SFTP_KEY_FILE=${SFTP_KEY_FILE}
       - BACKUP_TIME=${BACKUP_TIME:-}
       - BACKUP_EXTRA_DIRS=${BACKUP_EXTRA_DIRS:-}
+      - BACKUP_KEEP=${BACKUP_KEEP:-}
       - TZ=Europe/Berlin
 
   # One-off containers of ./restore.sh (not started by "docker compose up"): the root fs of the host is

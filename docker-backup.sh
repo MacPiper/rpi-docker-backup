@@ -47,6 +47,31 @@ function record_snapshot {
 	grep -oE 'snapshot [0-9a-f]+ saved' restic_check.log | cut -d' ' -f2 >> $SNAPSHOT_IDS
 }
 
+# Policy for the removal of old snapshots: the --keep-... options of "restic forget" in BACKUP_KEEP, or the default
+DEFAULT_KEEP="--keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75"
+
+# Split the policy into KEEP_OPTIONS, fails if BACKUP_KEEP contains anything else than --keep-... options with a value
+function parse_keep {
+	read -r -d '' -a KEEP_OPTIONS <<< "${BACKUP_KEEP:-$DEFAULT_KEEP}"
+	if [ ${#KEEP_OPTIONS[@]} -eq 0 ] ; then read -r -a KEEP_OPTIONS <<< "$DEFAULT_KEEP" ; fi
+	if ! [[ "${KEEP_OPTIONS[*]} " =~ ^(--keep-[a-z-]+[=\ ][A-Za-z0-9][^\ ]*\ )+$ ]] ; then
+		echo "[ERROR] Invalid BACKUP_KEEP '$BACKUP_KEEP' (expected e.g. $DEFAULT_KEEP), old snapshots are not removed"
+		return 1
+	fi
+}
+
+# Remove the old snapshots of one host only, other hosts using the same repository can have another policy
+# remove_old_snapshots HOSTNAME
+function remove_old_snapshots {
+	if parse_keep ; then
+		echo "[INFO] Removing old snapshots of host $1 (${KEEP_OPTIONS[*]})"
+		restic forget --host "$1" "${KEEP_OPTIONS[@]}" --prune && return 0
+		echo "[ERROR] Unable to remove old snapshots"
+	fi
+	notify_slack "Unable to remove old snapshots of host $1"
+	return 1
+}
+
 # Sleep until the given time of the day (today or the next day)
 sleep_until() {
 	local now next slp
@@ -361,8 +386,7 @@ function run_backup {
 	notify_influxdb "success=$count_success,failure=$count_failure,duration=$duration,added_bytes=$added_bytes"
 	notify_graphite success=$count_success failure=$count_failure duration=$duration added_bytes=$added_bytes
 
-	echo "[INFO] Removing old snapshots"
-	restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75 --prune
+	remove_old_snapshots "$1"
 }
 
 ########## Restore commands (run with ./restore.sh, see the README) ##########
@@ -728,6 +752,9 @@ case "$1" in
 		exit 1
 		;;
 esac
+
+# Report an invalid BACKUP_KEEP already at the start (the backups run nevertheless)
+parse_keep
 
 # First check the connection and the repository
 check_ok=0

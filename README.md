@@ -14,7 +14,7 @@ This image runs a backup every day (at the time set in `BACKUP_TIME`, or at a ra
 - The databases specified by the label `napnap75.backup.databases` (MySQL/MariaDB or PostgreSQL databases)
 - The volumes specified by the label `napnap75.backup.volumes`
 
-After each backup run, old snapshots are removed with `restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75 --prune`.
+After each backup run, old snapshots of this host are removed. By default 7 daily, 4 weekly, 12 monthly and 75 yearly snapshots are kept of each directory, volume and database, see `BACKUP_KEEP` in the [optional settings](#optional-settings).
 
 # Build
 There is no published image for this fork, build it yourself (on the machine where it shall run, or with `docker buildx build --platform ...` for another architecture) :
@@ -53,6 +53,9 @@ Note : the SSH host key of the remote host is not verified (`StrictHostKeyChecki
 - `BACKUP_TIME` : daily start time of the backup in the format `HH:MM` (in the time zone `TZ`), e.g. `BACKUP_TIME=02:30`. If not set (or invalid), a random time between 0:00 and 7:00 is chosen at container start (useful if several hosts backup to the same repository).
 - `TZ` : time zone used for the backup schedule and the log output, e.g. `TZ=Europe/Berlin`.
 - `NO_CHECK=true` (also `yes`, `1` or `on`) : skip the `restic check` of the repository at container start.
+- `BACKUP_KEEP` : which snapshots are kept when old ones are removed after each backup, as [`--keep-...` options of `restic forget`](https://restic.readthedocs.io/en/stable/060_forget.html#removing-snapshots-according-to-a-policy), e.g. `BACKUP_KEEP=--keep-within 30d --keep-monthly 12`. Default: `--keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75`. With an invalid value the backups run, but nothing is removed and an error is logged.
+  - Only snapshots of this host are removed, so several hosts using the same repository can have different settings. Older versions of this image removed the snapshots of all hosts: update the image on all hosts before using different settings.
+  - Snapshots of hosts which do not exist any more are kept until you remove them, e.g. all but the latest ones: `docker exec %NAME_OF_YOUR_CONTAINER% restic forget --host OLD_HOST --keep-last 1 --prune`.
 - `BACKUP_EXTRA_DIRS` : additional directories of the host to backup, separated by spaces, which do not belong to a container (e.g. a directory with env files shared by several services, or the directory of the backup container itself with its `.env`).
 
 # Usage (telling what to backup)
