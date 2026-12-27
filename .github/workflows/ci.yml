@@ -175,6 +175,59 @@ jobs:
           docker rm -fv amb-project amb-external amb-unmounted amb-explicit parent-app parent-sibling parent-rootfs
           docker volume rm ci-amb amb_ci-amb ci-key ci-explicit
 
+      - name: Test failures to stop and start containers
+        run: |
+          # this curl sends stop or start requests (FAIL_ACTION) for ctl-b to a missing container, so that Docker answers
+          # with an error, and fails to list the containers with FAIL_ACTION=list
+          mkdir -p ctl/data && echo v1 > ctl/data/file
+          cat > ctl/curl <<'EOF'
+          #!/bin/bash
+          args=()
+          for arg in "$@" ; do
+            if [[ "$FAIL_ACTION" == "list" && "$arg" == */containers/json ]] ; then arg="${arg%json}missing/json" ; fi
+            if [[ "$arg" == */containers/ctl-b/"$FAIL_ACTION" ]] ; then arg="${arg/ctl-b/missing}" ; fi
+            args+=("$arg")
+          done
+          exec /usr/bin/curl "${args[@]}"
+          EOF
+          chmod +x ctl/curl
+          RUN=(docker run --rm -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" -v "$PWD/ctl/curl:/usr/local/bin/curl:ro"
+               -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock)
+          BACKUP=("$IMAGE" /bin/docker-backup.sh run-once)
+          RESTORE=("$IMAGE" /bin/docker-backup.sh restore-dir "$PWD/ctl/data" --in-place)
+          running() { docker inspect -f '{{.State.Running}}' "$1" ; }
+          fails() { if "$@" > ctl/log 2>&1 ; then cat ctl/log ; echo "unexpected success" ; return 1 ; fi ; cat ctl/log ; }
+          docker run -d --init --name ctl-a -v "$PWD/ctl/data:/data" alpine sleep infinity
+          docker run -d --init --name ctl-b -v "$PWD/ctl/data:/data" --label "napnap75.backup.dirs=$PWD/ctl/data" \
+            --label napnap75.backup.stopstart alpine sleep infinity
+          # backup: without errors, with a container which is not stopped (backed up nevertheless) or not started again
+          "${RUN[@]}" -v /:/root_fs:ro "${BACKUP[@]}" | tee ctl/log
+          grep -F "[INFO] Backup finished: 1 succeeded, 0 failed" ctl/log
+          "${RUN[@]}" -v /:/root_fs:ro -e FAIL_ACTION=stop "${BACKUP[@]}" | tee ctl/log
+          grep -F "[ERROR] Unable to stop container ctl-b (HTTP status 404)" ctl/log
+          grep -F "[INFO] Backup finished: 1 succeeded, 1 failed" ctl/log
+          "${RUN[@]}" -v /:/root_fs:ro -e FAIL_ACTION=start "${BACKUP[@]}" | tee ctl/log
+          grep -F "[ERROR] Unable to start container ctl-b (HTTP status 404)" ctl/log
+          grep -F "[INFO] Backup finished: 1 succeeded, 1 failed" ctl/log
+          [ "$(running ctl-b)" == "false" ]
+          docker start ctl-b
+          "${RUN[@]}" -v /:/root_fs:ro -e FAIL_ACTION=list "${BACKUP[@]}" | tee ctl/log
+          grep -F "[INFO] Backup finished: 0 succeeded, 1 failed" ctl/log
+          # restore: nothing is changed if a container cannot be stopped or the containers are unknown, all are running afterwards
+          echo v2 > ctl/data/file
+          for action in stop list ; do
+            fails "${RUN[@]}" -v /:/root_fs -e FAIL_ACTION=$action "${RESTORE[@]}"
+            grep -F "nothing restored" ctl/log
+            [ "$(cat ctl/data/file)" == "v2" ]
+            [ "$(running ctl-a) $(running ctl-b)" == "true true" ]
+          done
+          # restore: a container which is not started again is reported
+          fails "${RUN[@]}" -v /:/root_fs -e FAIL_ACTION=start "${RESTORE[@]}"
+          grep -F "these containers could not be started: ctl-b" ctl/log
+          [ "$(cat ctl/data/file)" == "v1" ]
+          [ "$(running ctl-a) $(running ctl-b)" == "true false" ]
+          docker rm -fv ctl-a ctl-b
+
       - name: Test restore commands (list, restore-dir, restore-volume, browse) and tags
         run: |
           RUN=(docker run --rm --network "$NET" -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo"

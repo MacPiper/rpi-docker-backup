@@ -178,14 +178,21 @@ function backup_file {
 	backup_with_retry "$2" "$1" backup --host "$3" --tag "$4" --stdin --stdin-filename "$2"
 }
 
-# Stop or start a container ; control_container NAME stop|start
+# Stop or start a container, fails if Docker reports an error ; control_container NAME stop|start
 function control_container {
+	local response code
 	if [ "$2" == "stop" ] ; then
 		echo "[INFO] Stopping container $1"
 	else
 		echo "[INFO] Starting container $1"
 	fi
-	docker_api POST /containers/$1/$2
+	response=$(docker_api POST "/containers/$1/$2" -w '\n%{http_code}')
+	code=${response##*$'\n'}
+	# 204: done, 304: already stopped or started
+	if [[ "$code" != "204" && "$code" != "304" ]] ; then
+		echo "[ERROR] Unable to $2 container $1 (HTTP status $code): ${response%$'\n'*}"
+		return 1
+	fi
 }
 
 # Split the multiplexed output of a Docker exec without TTY (frames with an 8 byte header:
@@ -330,7 +337,10 @@ function run_backup {
 	done
 
 	# List all the containers
-	containers=$(docker_api GET /containers/json)
+	if ! containers=$(docker_api GET /containers/json --fail) ; then
+		echo "[ERROR] Unable to list the containers"
+		((++count_failure))
+	fi
 	for container_id in $(echo "$containers" | jq -r ".[].Id") ; do
 		container=$(echo "$containers" | jq -c --arg id "$container_id" '.[] | select(.Id == $id)')
 
@@ -364,7 +374,11 @@ function run_backup {
 			stopstart=$(echo "$container" | jq -r '.Labels["napnap75.backup.stopstart"] as $v
 				| if $v == null or ($v | ascii_downcase | test("^(false|no|0|off)$")) then "false" else "true" end')
 			if [[ "$stopstart" == "true" ]] ; then
-				control_container "$container_name" stop
+				# a backup of the running container is better than none, but it is reported as a failure
+				if ! control_container "$container_name" stop ; then
+					echo "[WARNING] Backing up container $container_name while it is running"
+					((++count_failure))
+				fi
 			else
 				echo "[INFO] Not stopping container $container_name"
 			fi
@@ -375,7 +389,7 @@ function run_backup {
 				count backup_dir "${entry%%|*}" "$1" "${entry#*|}" "${exclude_patterns[@]}"
 			done
 			if [[ "$stopstart" == "true" ]] ; then
-				control_container "$container_name" start
+				control_container "$container_name" start || ((++count_failure))
 			fi
 		fi
 
@@ -497,10 +511,13 @@ function check_empty_target {
 # or a parent directory) or a volume. Containers mounting the whole root fs are left out (backup and restore containers).
 # containers_using dir|volume NAME
 function containers_using {
+	local list
 	if [[ "$1" == "volume" ]] ; then
-		docker_api GET /containers/json -G --data-urlencode "filters={\"volume\":[\"$2\"]}" | jq -r '.[].Names[0] | ltrimstr("/")'
+		list=$(docker_api GET /containers/json --fail -G --data-urlencode "filters={\"volume\":[\"$2\"]}") || return 1
+		echo "$list" | jq -r '.[].Names[0] | ltrimstr("/")'
 	else
-		docker_api GET /containers/json | jq -r --arg d "$2" '.[]
+		list=$(docker_api GET /containers/json --fail) || return 1
+		echo "$list" | jq -r --arg d "$2" '.[]
 			| select(any(.Mounts[]?; .Source == $d or (.Source | startswith($d + "/"))
 					or (.Source as $s | $s != "/" and ($d | startswith($s + "/"))))
 				or ((.Labels["napnap75.backup.dirs"] // "") | split(" ") | index($d)))
@@ -524,7 +541,7 @@ function snapshot_excludes {
 # Restore a snapshot folder to a directory, deleting the files which are not in the snapshot when in place
 # (except those which were excluded from the backup), with the containers using it stopped ; restore_folder SNAPSHOT_ID FOLDER TARGET_DIR IN_PLACE CONTAINERS...
 function restore_folder {
-	local id=$1 folder=$2 target=$3 in_place=$4 rc container meta patterns pattern excludes=()
+	local id=$1 folder=$2 target=$3 in_place=$4 rc container meta patterns pattern excludes=() stopped=() not_started=()
 	shift 4
 	if $in_place ; then
 		# Without these patterns restic would delete the excluded files (e.g. the data directory of a database)
@@ -539,7 +556,15 @@ function restore_folder {
 			echo "[INFO] Excluded from the backup, left unchanged: ${patterns//$'\n'/ }"
 		fi
 	fi
-	for container in "$@" ; do control_container "$container" stop ; done
+	for container in "$@" ; do
+		stopped+=("$container")
+		if ! control_container "$container" stop ; then
+			# Never change files which are in use (start also this container: it may have been stopped nevertheless)
+			for container in "${stopped[@]}" ; do control_container "$container" start ; done
+			echo "[ERROR] Not all containers using the files could be stopped, nothing restored"
+			return 1
+		fi
+	done
 	if $in_place ; then
 		restic restore "$id:$folder" --target "/root_fs$target" --delete "${excludes[@]}"
 	else
@@ -555,9 +580,12 @@ function restore_folder {
 			chmod "$(printf '%o' "${meta#* }")" "/root_fs$target"
 		fi
 	fi
-	for container in "$@" ; do control_container "$container" start ; done
+	for container in "$@" ; do control_container "$container" start || not_started+=("$container") ; done
 	if [ $rc -ne 0 ] ; then
 		echo "[ERROR] Restore failed (restic exit code $rc)"
+	elif [ ${#not_started[@]} -gt 0 ] ; then
+		echo "[ERROR] The files are restored, but these containers could not be started: ${not_started[*]}"
+		rc=1
 	fi
 	return $rc
 }
@@ -583,13 +611,17 @@ function cmd_list {
 
 function cmd_restore_dir {
 	parse_options "$@" || return 1
-	local dir=${ARGS[0]%/} target found patterns containers=()
+	local dir=${ARGS[0]%/} target found patterns list containers=()
 	if [ ${#ARGS[@]} -ne 1 ] || [[ "$dir" != /?* ]] ; then usage ; return 1 ; fi
 	check_root_fs_writable || return 1
 	found=$(find_snapshot exact "/root_fs$dir" "directory $dir") || return 1
 	if $OPT_IN_PLACE ; then
 		target=$dir
-		mapfile -t containers < <(containers_using dir "$dir")
+		if ! list=$(containers_using dir "$dir") ; then
+			echo "[ERROR] Unable to list the containers using $dir, nothing restored"
+			return 1
+		fi
+		mapfile -t containers < <(printf '%s' "$list")
 	else
 		target=${OPT_TARGET:-$dir-restore}
 		check_empty_target "$target" || return 1
@@ -610,7 +642,7 @@ function cmd_restore_dir {
 
 function cmd_restore_volume {
 	parse_options "$@" || return 1
-	local name=${ARGS[0]} found id folder volume tags labels mountpoint containers=()
+	local name=${ARGS[0]} found id folder volume tags labels mountpoint list containers=()
 	if [ ${#ARGS[@]} -ne 1 ] ; then usage ; return 1 ; fi
 	check_root_fs_writable || return 1
 	found=$(find_snapshot suffix "/volumes/$name/_data" "volume $name") || return 1
@@ -636,7 +668,11 @@ function cmd_restore_volume {
 			return 1
 		fi
 	else
-		mapfile -t containers < <(containers_using volume "$name")
+		if ! list=$(containers_using volume "$name") ; then
+			echo "[ERROR] Unable to list the containers using volume $name, nothing restored"
+			return 1
+		fi
+		mapfile -t containers < <(printf '%s' "$list")
 	fi
 	mountpoint=$(echo "$volume" | jq -r '.Mountpoint')
 	echo "[INFO] Restoring volume $name from snapshot ${id:0:8} to $mountpoint"

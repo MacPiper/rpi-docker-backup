@@ -307,7 +307,7 @@ Run the commands in the directory of this project. They start a one-off containe
 
 What to know before restoring:
 
-- **In place means exact:** files which are not in the snapshot are deleted, except those excluded from the backup. Running containers using the directory (or a parent directory) or volume are stopped and started again, except containers which mount the whole root file system `/`.
+- **In place means exact:** files which are not in the snapshot are deleted, except those excluded from the backup. Running containers using the directory (or a parent directory) or volume are stopped and started again, except containers which mount the whole root file system `/`. If one of them cannot be stopped, nothing is restored.
 - **Copies** of directories with excluded files are incomplete, use `--in-place` to go back. For complete copies with a compose file, the commands to replace the original are shown.
 - **Do not start a copy** next to the original if its compose file contains absolute paths, or fixed project, container or volume names. It would use the data of the original.
 - **Databases:** existing tables are replaced, tables which are not in the dump are kept. PostgreSQL restores in a single transaction: in case of an error nothing is changed. A missing database is created.
