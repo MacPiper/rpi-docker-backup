@@ -97,7 +97,7 @@ Labels are set on the application containers. Several values are separated by sp
 | Label | Value | Set on |
 |---|---|---|
 | `napnap75.backup.dirs` | Absolute paths of directories on the host | any container |
-| `napnap75.backup.volumes` | Named volumes, as written in the compose file or with their full name | any container |
+| `napnap75.backup.volumes` | Named volumes, as written in the compose file or with their full name. Volumes mounted by the container take precedence over others with the same name | any container |
 | `napnap75.backup.databases` | Names of databases to dump | the database container |
 | `napnap75.backup.stopstart` | No value: stop the container while its directories and volumes are backed up. `false`, `no`, `0` or `off` disables it | the container using the files |
 | `napnap75.backup.exclude` | Patterns of files to skip in the directories and volumes of this container | same container as `dirs` or `volumes` |
@@ -307,7 +307,7 @@ Run the commands in the directory of this project. They start a one-off containe
 
 What to know before restoring:
 
-- **In place means exact:** files which are not in the snapshot are deleted, except those excluded from the backup. Running containers using the directory or volume are stopped and started again.
+- **In place means exact:** files which are not in the snapshot are deleted, except those excluded from the backup. Running containers using the directory (or a parent directory) or volume are stopped and started again, except containers which mount the whole root file system `/`.
 - **Copies** of directories with excluded files are incomplete, use `--in-place` to go back. For complete copies with a compose file, the commands to replace the original are shown.
 - **Do not start a copy** next to the original if its compose file contains absolute paths, or fixed project, container or volume names. It would use the data of the original.
 - **Databases:** existing tables are replaced, tables which are not in the dump are kept. PostgreSQL restores in a single transaction: in case of an error nothing is changed. A missing database is created.

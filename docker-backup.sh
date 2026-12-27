@@ -266,16 +266,41 @@ function exec_output {
 	docker_api POST /exec/$1/start -H "Content-Type: application/json" -d '{"Detach":false,"Tty":false}' | docker_demux
 }
 
-# Print the JSON description of a volume, given by its name or by its name inside a compose project
-# volume_info NAME [COMPOSE_PROJECT]
+# Print the JSON description of a volume ; volume_info NAME
 function volume_info {
-	local name info
-	for name in "$1" ${2:+"${2}_$1"} ; do
-		info=$(docker_api GET "/volumes/$name")
-		if [[ "$(echo "$info" | jq -r '.Mountpoint // empty' 2> /dev/null)" != "" ]] ; then
-			echo "$info"
-			return 0
+	local info
+	info=$(docker_api GET "/volumes/$1")
+	[[ "$(echo "$info" | jq -r '.Mountpoint // empty' 2> /dev/null)" != "" ]] || return 1
+	echo "$info"
+}
+
+# Print the JSON description of the volume meant by a label, given by its name in the compose file or its full name
+# labelled_volume NAME CONTAINER_JSON
+# The volumes mounted by the container take precedence: another volume of the host can have the same name.
+function labelled_volume {
+	local name=$1 project mounted volume info
+	project=$(echo "$2" | jq -r '.Labels["com.docker.compose.project"] // empty')
+	mapfile -t mounted < <(echo "$2" | jq -r '.Mounts[]? | select(.Type == "volume") | .Name // empty')
+	# Name in the compose file (the volume can have any name, set with "name:")
+	if [[ "$project" != "" ]] ; then
+		for volume in "${mounted[@]}" ; do
+			info=$(volume_info "$volume") || continue
+			if echo "$info" | jq -e --arg p "$project" --arg v "$name" '(.Labels // {})
+				| .["com.docker.compose.project"] == $p and .["com.docker.compose.volume"] == $v' > /dev/null ; then
+				echo "$info"
+				return 0
+			fi
+		done
+	fi
+	for volume in ${project:+"${project}_$name"} "$name" ; do
+		if [[ " ${mounted[*]} " == *" $volume "* ]] ; then
+			volume_info "$volume"
+			return
 		fi
+	done
+	# Not mounted by this container (the label can be set on any container): prefer the volume of its project
+	for volume in ${project:+"${project}_$name"} "$name" ; do
+		volume_info "$volume" && return 0
 	done
 	return 1
 }
@@ -318,9 +343,8 @@ function run_backup {
 		for dir_name in $(echo "$container" | jq -r '.Labels["napnap75.backup.dirs"] // empty') ; do
 			entries+=("$dir_name|container=$container_name,type=dir")
 		done
-		project=$(echo "$container" | jq -r '.Labels["com.docker.compose.project"] // empty')
 		for volume_name in $(echo "$container" | jq -r '.Labels["napnap75.backup.volumes"] // empty') ; do
-			volume=$(volume_info "$volume_name" "$project")
+			volume=$(labelled_volume "$volume_name" "$container")
 			if [[ "$volume" == "" ]] ; then
 				echo "[ERROR] Volume $volume_name of container $container_name not found"
 				((++count_failure))
@@ -469,14 +493,16 @@ function check_empty_target {
 	fi
 }
 
-# Print the names of the running containers using a directory of the host (as mount or label) or a volume
+# Print the names of the running containers using a directory of the host (as label, or mounting it, a directory below
+# or a parent directory) or a volume. Containers mounting the whole root fs are left out (backup and restore containers).
 # containers_using dir|volume NAME
 function containers_using {
 	if [[ "$1" == "volume" ]] ; then
 		docker_api GET /containers/json -G --data-urlencode "filters={\"volume\":[\"$2\"]}" | jq -r '.[].Names[0] | ltrimstr("/")'
 	else
 		docker_api GET /containers/json | jq -r --arg d "$2" '.[]
-			| select(any(.Mounts[]?; .Source == $d or (.Source | startswith($d + "/")))
+			| select(any(.Mounts[]?; .Source == $d or (.Source | startswith($d + "/"))
+					or (.Source as $s | $s != "/" and ($d | startswith($s + "/"))))
 				or ((.Labels["napnap75.backup.dirs"] // "") | split(" ") | index($d)))
 			| .Names[0] | ltrimstr("/")'
 	fi

@@ -136,6 +136,45 @@ jobs:
           docker rm -fv app-plain-vol app-compose-vol
           docker volume rm ci-plain-vol ciproj_data
 
+      - name: Test volumes with ambiguous names and restore below a mounted directory
+        run: |
+          RUN=(docker run --rm -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo"
+               -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock)
+          # volumes of the project "amb" and unrelated volumes with the same names without the prefix
+          docker volume create ci-amb
+          docker volume create amb_ci-amb
+          docker volume create ci-key
+          docker volume create --label com.docker.compose.project=amb --label com.docker.compose.volume=ci-key ci-explicit
+          LABELS=(--label com.docker.compose.project=amb --label "napnap75.backup.volumes=ci-amb")
+          docker run -d --name amb-project -v amb_ci-amb:/v "${LABELS[@]}" alpine sleep infinity
+          docker run -d --name amb-external -v ci-amb:/v "${LABELS[@]}" alpine sleep infinity
+          docker run -d --name amb-unmounted "${LABELS[@]}" alpine sleep infinity
+          docker run -d --name amb-explicit -v ci-explicit:/v --label com.docker.compose.project=amb \
+            --label "napnap75.backup.volumes=ci-key" alpine sleep infinity
+          # an application mounting the parent of the directory to restore, and containers which do not use it
+          mkdir -p parent/uploads parent/up && echo v1 > parent/uploads/file
+          docker run -d --name parent-app -v "$PWD/parent:/data" alpine sleep infinity
+          docker run -d --name parent-sibling -v "$PWD/parent/up:/data" alpine sleep infinity
+          docker run -d --name parent-rootfs -v /:/host:ro alpine sleep infinity
+          "${RUN[@]}" -v /:/root_fs:ro -e "BACKUP_EXTRA_DIRS=$PWD/parent/uploads" "$IMAGE" /bin/docker-backup.sh run-once | tee ambiguous.log
+          "${RUN[@]}" "$IMAGE" restic snapshots --json > ambsnap.json
+          volumes=$(jq -r '.[].tags // [] | select(any(startswith("container=amb-")))
+            | map(select(startswith("container=") or startswith("volume=")) | sub("^[a-z]+="; "")) | join(":")' ambsnap.json | sort | tr '\n' ' ')
+          echo "volumes: $volumes"
+          [ "$volumes" == "amb-explicit:ci-explicit amb-external:ci-amb amb-project:amb_ci-amb amb-unmounted:amb_ci-amb " ]
+          # restore in place: only the application is stopped and started
+          echo v2 > parent/uploads/file
+          since=$(date +%s)
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-dir "$PWD/parent/uploads" --in-place
+          [ "$(cat parent/uploads/file)" == "v1" ]
+          sleep 1
+          events=$(docker events --since "$since" --until "$(date +%s)" --filter event=stop --filter event=start \
+            --format '{{.Actor.Attributes.name}}:{{.Action}}' | grep '^parent-' | tr '\n' ' ')
+          echo "events: $events"
+          [ "$events" == "parent-app:stop parent-app:start " ]
+          docker rm -fv amb-project amb-external amb-unmounted amb-explicit parent-app parent-sibling parent-rootfs
+          docker volume rm ci-amb amb_ci-amb ci-key ci-explicit
+
       - name: Test restore commands (list, restore-dir, restore-volume, browse) and tags
         run: |
           RUN=(docker run --rm --network "$NET" -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo"
