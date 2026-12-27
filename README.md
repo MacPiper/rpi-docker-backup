@@ -137,6 +137,16 @@ Use `./restore.sh browse` and copy the files to `/root_fs/...`, or restore the d
 5. Applications with databases: start the database service only (`docker compose up -d %DB_SERVICE%`), restore the dump with `./restore.sh restore-db CONTAINER DATABASE --host OLD_HOST`, then start the application (`docker compose up -d`). Applications without database: `docker compose up -d`.
 6. Start the backup: `docker compose up -d` in the directory of this repository. If the new host has another name, its snapshots are stored under the new name.
 
+### Restore immich
+For immich with its default directories and the labels of the [example above](#usage-telling-what-to-backup) (database as a dump, `postgres`, `thumbs` and `encoded-video` excluded). Tested with immich 4.0.1. On a new host, add `--host OLD_HOST` to the restore commands.
+
+1. If immich is still running, stop it in its directory: `docker compose down`.
+2. Restore the directory: `./restore.sh restore-dir /home/user/immich --in-place`. External libraries are not part of it: restore or mount them at their original paths before immich starts.
+3. Start only the database, in the directory of immich: `docker compose up -d database`. If its data directory is missing, an empty database is created.
+4. Restore the dump: `./restore.sh restore-db immich_postgres immich`. The rebuild of the vector indexes takes some time (about a minute for 60,000 photos).
+5. Start immich: `docker compose up -d`. Use the immich version of the backup and update it afterwards.
+6. Generate the excluded files again, in the administration of immich under the job queues: first extract the metadata of all files, then generate the missing thumbnails and transcode the missing videos. The metadata job is required for motion photos: immich stores their video parts in `encoded-video` and extracts them from the photos again if they are missing.
+
 ### Test the backups
 Restoring on another host is the best test of the backups (and of the complete restore): the copy does not conflict with the running original, e.g. `./restore.sh restore-dir /home/pi/app --host OLD_HOST --target /tmp/restore-test/app`.
 
