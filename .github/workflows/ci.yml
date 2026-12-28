@@ -1,0 +1,705 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  IMAGE: rpi-docker-backup:ci
+  NET: backup-ci
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build image
+        run: docker build -t "$IMAGE" .
+
+      - name: Show restic version
+        run: docker run --rm "$IMAGE" restic version
+
+      - name: Prepare tests
+        run: |
+          echo "1234567890" > restic_pass
+          mkdir -p backup restic_repo
+          echo "test" > backup/file
+          docker network create "$NET"
+
+      - name: Test local repository
+        run: |
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            --name docker-backup-local --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once
+          docker run --rm \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            "$IMAGE" restic snapshots --json \
+            | jq -e --arg p "/root_fs$PWD/backup" 'any(.[].paths[]; . == $p)'
+
+      - name: Test Docker API version and stop/start of containers
+        run: |
+          mkdir -p backup-stopstart && echo "stopstart" > backup-stopstart/file
+          docker run -d --name app.with.dots --label "napnap75.backup.dirs=$PWD/backup-stopstart" \
+            --label "napnap75.backup.stopstart=true" alpine sleep infinity
+          docker run -d --name app-nostop --label "napnap75.backup.dirs=$PWD/backup-stopstart" \
+            --label "napnap75.backup.stopstart=False" alpine sleep infinity
+          since=$(date +%s)
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once | tee backup.log
+          # the API version of the daemon is used
+          grep -F "[INFO] Using Docker API version $(docker version --format '{{.Server.APIVersion}}')" backup.log
+          # the container was stopped and started again (by its full name, which contains dots)
+          events=$(docker events --since "$since" --until "$(date +%s)" --filter container=app.with.dots --format '{{.Action}}' | tr '\n' ' ')
+          echo "events: $events"
+          [[ "$events" == *stop*start* ]]
+          [ "$(docker inspect -f '{{.State.Running}}' app.with.dots)" == "true" ]
+          grep -F "[INFO] Stopping container app.with.dots" backup.log
+          # stopstart=False: not stopped
+          nostop=$(docker events --since "$since" --until "$(date +%s)" --filter container=app-nostop --format '{{.Action}}' | tr '\n' ' ')
+          echo "events app-nostop: $nostop"
+          [[ "$nostop" != *stop* ]]
+          grep -F "[INFO] Not stopping container app-nostop" backup.log
+          grep -F "[INFO] Removing old snapshots" backup.log
+          docker rm -fv app.with.dots app-nostop
+
+      - name: Test failed backups are counted as failures and NO_CHECK
+        run: |
+          # wrong password: the check is skipped with NO_CHECK=yes, so the backup itself fails
+          set +e
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" -e "RESTIC_PASSWORD=wrong" \
+            -e "NO_CHECK=yes" --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once > failed.log 2>&1
+          set -e
+          cat failed.log
+          if grep -F "First checking the repository" failed.log; then exit 1; fi
+          grep -E "\[ERROR\] Backup of directory .*/backup failed \(restic exit code [0-9]+\)" failed.log
+          grep -E "\[INFO\] Backup finished: 0 succeeded, 1 failed" failed.log
+
+      - name: Test waiting for a locked repository
+        run: |
+          # another restic process holds a lock for 20 s (backup reading from a slow stdin)
+          docker run -d --name lock-holder \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            "$IMAGE" sh -c 'sleep 20 | restic backup --stdin --stdin-filename lock-test'
+          sleep 3
+          docker run --rm \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once | tee locked.log
+          docker rm -fv lock-holder
+          grep -F "[INFO] Repository locked, waiting" locked.log
+          grep -E "^snapshot [0-9a-f]+ saved" locked.log
+
+      - name: Test volume backup
+        run: |
+          # a plain volume and a volume created by a compose project "ciproj" (named "ciproj_data")
+          docker volume create ci-plain-vol
+          docker volume create ciproj_data
+          docker run --rm -v ci-plain-vol:/v alpine sh -c 'echo plain-volume > /v/file'
+          docker run --rm -v ciproj_data:/v alpine sh -c 'echo compose-volume > /v/file'
+          docker run -d --name app-plain-vol -v ci-plain-vol:/data \
+            --label "napnap75.backup.volumes=ci-plain-vol missing-vol" alpine sleep infinity
+          docker run -d --name app-compose-vol -v ciproj_data:/data \
+            --label "com.docker.compose.project=ciproj" --label "napnap75.backup.volumes=data" \
+            --label "napnap75.backup.stopstart=true" alpine sleep infinity
+          docker run --rm \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once | tee volumes.log
+          grep -F "[ERROR] Volume missing-vol of container app-plain-vol not found" volumes.log
+          grep -F "[INFO] Stopping container app-compose-vol" volumes.log
+          # the files of both volumes are in the repository
+          for v in ci-plain-vol:plain-volume ciproj_data:compose-volume ; do
+            mp=$(docker volume inspect -f '{{.Mountpoint}}' "${v%%:*}")
+            content=$(docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              "$IMAGE" restic dump --path "/root_fs$mp" latest "/root_fs$mp/file")
+            echo "$mp: $content"
+            [ "$content" == "${v#*:}" ]
+          done
+          docker rm -fv app-plain-vol app-compose-vol
+          docker volume rm ci-plain-vol ciproj_data
+
+      - name: Test volumes with ambiguous names and restore below a mounted directory
+        run: |
+          RUN=(docker run --rm -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo"
+               -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock)
+          # volumes of the project "amb" and unrelated volumes with the same names without the prefix
+          docker volume create ci-amb
+          docker volume create amb_ci-amb
+          docker volume create ci-key
+          docker volume create --label com.docker.compose.project=amb --label com.docker.compose.volume=ci-key ci-explicit
+          LABELS=(--label com.docker.compose.project=amb --label "napnap75.backup.volumes=ci-amb")
+          docker run -d --name amb-project -v amb_ci-amb:/v "${LABELS[@]}" alpine sleep infinity
+          docker run -d --name amb-external -v ci-amb:/v "${LABELS[@]}" alpine sleep infinity
+          docker run -d --name amb-unmounted "${LABELS[@]}" alpine sleep infinity
+          docker run -d --name amb-explicit -v ci-explicit:/v --label com.docker.compose.project=amb \
+            --label "napnap75.backup.volumes=ci-key" alpine sleep infinity
+          # an application mounting the parent of the directory to restore, and containers which do not use it
+          mkdir -p parent/uploads parent/up && echo v1 > parent/uploads/file
+          docker run -d --name parent-app -v "$PWD/parent:/data" alpine sleep infinity
+          docker run -d --name parent-sibling -v "$PWD/parent/up:/data" alpine sleep infinity
+          docker run -d --name parent-rootfs -v /:/host:ro alpine sleep infinity
+          "${RUN[@]}" -v /:/root_fs:ro -e "BACKUP_EXTRA_DIRS=$PWD/parent/uploads" "$IMAGE" /bin/docker-backup.sh run-once | tee ambiguous.log
+          "${RUN[@]}" "$IMAGE" restic snapshots --json > ambsnap.json
+          volumes=$(jq -r '.[].tags // [] | select(any(startswith("container=amb-")))
+            | map(select(startswith("container=") or startswith("volume=")) | sub("^[a-z]+="; "")) | join(":")' ambsnap.json | sort | tr '\n' ' ')
+          echo "volumes: $volumes"
+          [ "$volumes" == "amb-explicit:ci-explicit amb-external:ci-amb amb-project:amb_ci-amb amb-unmounted:amb_ci-amb " ]
+          # restore in place: only the application is stopped and started
+          echo v2 > parent/uploads/file
+          since=$(date +%s)
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-dir "$PWD/parent/uploads" --in-place
+          [ "$(cat parent/uploads/file)" == "v1" ]
+          sleep 1
+          events=$(docker events --since "$since" --until "$(date +%s)" --filter event=stop --filter event=start \
+            --format '{{.Actor.Attributes.name}}:{{.Action}}' | grep '^parent-' | tr '\n' ' ')
+          echo "events: $events"
+          [ "$events" == "parent-app:stop parent-app:start " ]
+          docker rm -fv amb-project amb-external amb-unmounted amb-explicit parent-app parent-sibling parent-rootfs
+          docker volume rm ci-amb amb_ci-amb ci-key ci-explicit
+
+      - name: Test failures to stop and start containers
+        run: |
+          # this curl sends stop or start requests (FAIL_ACTION) for ctl-b to a missing container, so that Docker answers
+          # with an error, and fails to list the containers with FAIL_ACTION=list
+          mkdir -p ctl/data && echo v1 > ctl/data/file
+          cat > ctl/curl <<'EOF'
+          #!/bin/bash
+          args=()
+          for arg in "$@" ; do
+            if [[ "$FAIL_ACTION" == "list" && "$arg" == */containers/json ]] ; then arg="${arg%json}missing/json" ; fi
+            if [[ "$arg" == */containers/ctl-b/"$FAIL_ACTION" ]] ; then arg="${arg/ctl-b/missing}" ; fi
+            args+=("$arg")
+          done
+          exec /usr/bin/curl "${args[@]}"
+          EOF
+          chmod +x ctl/curl
+          RUN=(docker run --rm -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" -v "$PWD/ctl/curl:/usr/local/bin/curl:ro"
+               -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock)
+          BACKUP=("$IMAGE" /bin/docker-backup.sh run-once)
+          RESTORE=("$IMAGE" /bin/docker-backup.sh restore-dir "$PWD/ctl/data" --in-place)
+          running() { docker inspect -f '{{.State.Running}}' "$1" ; }
+          fails() { if "$@" > ctl/log 2>&1 ; then cat ctl/log ; echo "unexpected success" ; return 1 ; fi ; cat ctl/log ; }
+          docker run -d --init --name ctl-a -v "$PWD/ctl/data:/data" alpine sleep infinity
+          docker run -d --init --name ctl-b -v "$PWD/ctl/data:/data" --label "napnap75.backup.dirs=$PWD/ctl/data" \
+            --label napnap75.backup.stopstart alpine sleep infinity
+          # backup: without errors, with a container which is not stopped (backed up nevertheless) or not started again
+          "${RUN[@]}" -v /:/root_fs:ro "${BACKUP[@]}" | tee ctl/log
+          grep -F "[INFO] Backup finished: 1 succeeded, 0 failed" ctl/log
+          "${RUN[@]}" -v /:/root_fs:ro -e FAIL_ACTION=stop "${BACKUP[@]}" | tee ctl/log
+          grep -F "[ERROR] Unable to stop container ctl-b (HTTP status 404)" ctl/log
+          grep -F "[INFO] Backup finished: 1 succeeded, 1 failed" ctl/log
+          "${RUN[@]}" -v /:/root_fs:ro -e FAIL_ACTION=start "${BACKUP[@]}" | tee ctl/log
+          grep -F "[ERROR] Unable to start container ctl-b (HTTP status 404)" ctl/log
+          grep -F "[INFO] Backup finished: 1 succeeded, 1 failed" ctl/log
+          [ "$(running ctl-b)" == "false" ]
+          docker start ctl-b
+          "${RUN[@]}" -v /:/root_fs:ro -e FAIL_ACTION=list "${BACKUP[@]}" | tee ctl/log
+          grep -F "[INFO] Backup finished: 0 succeeded, 1 failed" ctl/log
+          # restore: nothing is changed if a container cannot be stopped or the containers are unknown, all are running afterwards
+          echo v2 > ctl/data/file
+          for action in stop list ; do
+            fails "${RUN[@]}" -v /:/root_fs -e FAIL_ACTION=$action "${RESTORE[@]}"
+            grep -F "nothing restored" ctl/log
+            [ "$(cat ctl/data/file)" == "v2" ]
+            [ "$(running ctl-a) $(running ctl-b)" == "true true" ]
+          done
+          # restore: a container which is not started again is reported
+          fails "${RUN[@]}" -v /:/root_fs -e FAIL_ACTION=start "${RESTORE[@]}"
+          grep -F "these containers could not be started: ctl-b" ctl/log
+          [ "$(cat ctl/data/file)" == "v1" ]
+          [ "$(running ctl-a) $(running ctl-b)" == "true false" ]
+          docker rm -fv ctl-a ctl-b
+
+      - name: Test restore commands (list, restore-dir, restore-volume, browse) and tags
+        run: |
+          RUN=(docker run --rm --network "$NET" -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo"
+               -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock)
+          # a directory of a container, a volume of a compose project and an extra directory of the host
+          mkdir -p rdata extra && echo v1 > rdata/file && echo extra > extra/file
+          docker volume create --label com.docker.compose.project=rproj --label com.docker.compose.volume=vol rproj_vol
+          docker run --rm -v rproj_vol:/v alpine sh -c 'echo vol-v1 > /v/file'
+          docker run -d --name app-restore -v "$PWD/rdata:/data" -v rproj_vol:/vol --label "napnap75.backup.dirs=$PWD/rdata" \
+            --label "com.docker.compose.project=rproj" --label "napnap75.backup.volumes=vol" alpine sleep infinity
+          "${RUN[@]}" -v /:/root_fs:ro -e "BACKUP_EXTRA_DIRS=$PWD/extra" "$IMAGE" /bin/docker-backup.sh run-once > rbackup.log
+          grep -F "[INFO] Backing up extra dir $PWD/extra" rbackup.log
+          # the snapshots are tagged with the container, the type and the volume
+          "${RUN[@]}" "$IMAGE" restic snapshots --json --latest 1 > rsnap.json
+          jq -e --arg p "/root_fs$PWD/rdata" '.[] | select(.paths[0] == $p) | .tags | index("container=app-restore") and index("type=dir")' rsnap.json
+          jq -e '.[] | select(.paths[0] | endswith("/volumes/rproj_vol/_data")) | .tags
+            | index("type=volume") and index("volume=rproj_vol") and index("compose_project=rproj") and index("compose_volume=vol")' rsnap.json
+          jq -e --arg p "/root_fs$PWD/extra" '.[] | select(.paths[0] == $p) | .tags | index("extra=extra") and index("type=dir")' rsnap.json
+          first=$(jq -r --arg p "/root_fs$PWD/rdata" '.[] | select(.paths[0] == $p) | .short_id' rsnap.json)
+          # second state
+          echo v2 > rdata/file && echo added > rdata/added
+          docker run --rm -v rproj_vol:/v alpine sh -c 'echo vol-v2 > /v/file'
+          "${RUN[@]}" -v /:/root_fs:ro "$IMAGE" /bin/docker-backup.sh run-once > /dev/null
+          # list
+          "${RUN[@]}" -v /:/root_fs:ro "$IMAGE" /bin/docker-backup.sh list | tee list.log
+          grep -E "^dir .* $PWD/rdata  \(container app-restore\)$" list.log
+          grep -E "^dir .* $PWD/extra$" list.log
+          grep -E "^volume .* rproj_vol  \(container app-restore\)$" list.log
+          # restore commands need a writable root fs
+          set +e
+          "${RUN[@]}" -v /:/root_fs:ro "$IMAGE" /bin/docker-backup.sh restore-dir "$PWD/rdata" > ro.log 2>&1
+          rc=$?
+          set -e
+          [ $rc -ne 0 ]
+          grep -F "mounted read-only" ro.log
+          # restore-dir: by default to DIRECTORY-restore (latest snapshot)
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-dir "$PWD/rdata"
+          [ "$(cat rdata-restore/file)" == "v2" ]
+          [ -f rdata-restore/added ]
+          # owner and mode of the restored directory are those of the original
+          [ "$(stat -c '%u:%g %a' rdata-restore)" == "$(stat -c '%u:%g %a' rdata)" ]
+          # ... and not again into the same (not empty) directory
+          set +e
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-dir "$PWD/rdata" > again.log 2>&1
+          rc=$?
+          set -e
+          [ $rc -ne 0 ]
+          grep -F "already exists and is not empty" again.log
+          # restore-dir --in-place of an older snapshot: files not in the snapshot are deleted, the container is stopped and started
+          since=$(date +%s)
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-dir "$PWD/rdata" --in-place --snapshot "$first"
+          [ "$(cat rdata/file)" == "v1" ]
+          [ ! -e rdata/added ]
+          sleep 1
+          events=$(docker events --since "$since" --until "$(date +%s)" --filter container=app-restore --format '{{.Action}}' | tr '\n' ' ')
+          echo "events: $events"
+          [[ "$events" == *stop*start* ]]
+          # restore-volume: in place, the container using it is stopped and started
+          docker run --rm -v rproj_vol:/v alpine sh -c 'echo broken > /v/file'
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-volume rproj_vol
+          [ "$(docker run --rm -v rproj_vol:/v alpine cat /v/file)" == "vol-v2" ]
+          [ "$(docker inspect -f '{{.State.Running}}' app-restore)" == "true" ]
+          # restore-volume --target: the files only
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-volume rproj_vol --target "$PWD/vol-files"
+          [ "$(cat vol-files/file)" == "vol-v2" ]
+          # restore-volume of a missing volume: created with the compose labels
+          docker rm -fv app-restore
+          docker volume rm rproj_vol
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-volume rproj_vol
+          [ "$(docker volume inspect -f '{{index .Labels "com.docker.compose.project"}}/{{index .Labels "com.docker.compose.volume"}}' rproj_vol)" == "rproj/vol" ]
+          [ "$(docker run --rm -v rproj_vol:/v alpine cat /v/file)" == "vol-v2" ]
+          docker volume rm rproj_vol
+          # browse: the repository is mounted with FUSE
+          "${RUN[@]}" -v /:/root_fs:ro --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:unconfined \
+            "$IMAGE" /bin/docker-backup.sh browse sh -c "ls /mnt/restic/ids/$first/root_fs$PWD/rdata; ls /mnt/restic/tags; ls /mnt/restic/tags/extra=extra/*/root_fs$PWD/extra/file" | tee browse.log
+          grep -x file browse.log
+          grep -x "container=app-restore" browse.log
+
+      - name: Test excludes (napnap75.backup.exclude)
+        run: |
+          RUN=(docker run --rm -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo"
+               -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock)
+          # an application directory like immich (with wildcards in its name), and a volume
+          d="$PWD/ex[1]app"
+          mkdir -p "$d"/{postgres/base,library/thumbs/u1,library/upload/library/thumbs,library/upload/postgres}
+          echo v1 > "$d/compose.yml"
+          touch "$d"/{postgres/base/1,library/thumbs/.immich,library/thumbs/u1/t,library/upload/library/thumbs/deep,library/upload/postgres/deep}
+          docker volume create ci-ex-vol
+          docker run --rm -v ci-ex-vol:/v alpine sh -c 'mkdir /v/postgres && touch /v/postgres/x /v/keep'
+          docker run -d --name app-exclude -v ci-ex-vol:/v --label "napnap75.backup.dirs=$d" --label "napnap75.backup.volumes=ci-ex-vol" \
+            --label "napnap75.backup.exclude=postgres library/thumbs/* !library/thumbs/.immich" alpine sleep infinity
+          "${RUN[@]}" -v /:/root_fs:ro "$IMAGE" /bin/docker-backup.sh run-once | tee exclude.log
+          if grep -F "[ERROR]" exclude.log; then exit 1; fi
+          # directory: excluded at the top only, the exception is included
+          "${RUN[@]}" "$IMAGE" restic snapshots --json --tag container=app-exclude,type=dir,excludes=yes > exsnap.json
+          id=$(jq -er '.[0].id' exsnap.json)
+          "${RUN[@]}" "$IMAGE" restic ls "$id" > exls.log
+          for f in compose.yml library/thumbs/.immich library/upload/library/thumbs/deep library/upload/postgres/deep ; do
+            grep -xF "/root_fs$d/$f" exls.log
+          done
+          for f in postgres library/thumbs/u1 ; do
+            if grep -xF "/root_fs$d/$f" exls.log; then echo "$f not excluded"; exit 1; fi
+          done
+          # volume
+          id=$("${RUN[@]}" "$IMAGE" restic snapshots --json --tag container=app-exclude,type=volume | jq -er '.[0].id')
+          "${RUN[@]}" "$IMAGE" restic ls "$id" > exvol.log
+          grep "/_data/keep$" exvol.log
+          if grep "/_data/postgres" exvol.log; then exit 1; fi
+          "${RUN[@]}" "$IMAGE" /bin/docker-backup.sh list | grep -F "$d  (container app-exclude)  (with excludes)"
+          # restore in place: added files are deleted, the excluded files are kept
+          echo v2 > "$d/compose.yml" && touch "$d/added"
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-dir "$d" --in-place | tee exrestore.log
+          grep -F "left unchanged: /postgres /library/thumbs/* !/library/thumbs/.immich" exrestore.log
+          [ "$(cat "$d/compose.yml")" == "v1" ]
+          [ ! -e "$d/added" ]
+          [ -f "$d/postgres/base/1" ]
+          [ -f "$d/library/thumbs/u1/t" ]
+          docker run --rm -v ci-ex-vol:/v alpine touch /v/added
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-volume ci-ex-vol
+          docker run --rm -v ci-ex-vol:/v alpine sh -c '[ -f /v/keep ] && [ -f /v/postgres/x ] && [ ! -e /v/added ]'
+          # restore to a copy: warns instead of proposing to replace the original
+          "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-dir "$d" | tee excopy.log
+          grep -F "[WARNING] The copy is not complete" excopy.log
+          if grep -F "To replace the original" excopy.log; then exit 1; fi
+          docker rm -fv app-exclude
+          docker volume rm ci-ex-vol
+
+      - name: Test removal of old snapshots (BACKUP_KEEP, only of this host)
+        run: |
+          mkdir -p keep_repo backup-keep && echo "keep" > backup-keep/file
+          host=$(docker info --format '{{.Name}}')
+          opts=(--rm -v "$PWD/keep_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo"
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass"
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro)
+          # 5 daily snapshots of this host and of another host in the same repository
+          docker run "${opts[@]}" -e "HOST=$host" -e "DIR=/root_fs$PWD/backup-keep" "$IMAGE" bash -ec '
+            restic init
+            for h in "$HOST" other-host ; do for d in 1 2 3 4 5 ; do
+              restic backup -q --host "$h" --time "2020-03-0$d 12:00:00" "$DIR"
+            done ; done'
+          count() { docker run "${opts[@]}" "$IMAGE" restic snapshots --json --host "$1" | jq length ; }
+          [ "$(count "$host") $(count other-host)" == "5 5" ]
+          run() { docker run "${opts[@]}" -e "BACKUP_EXTRA_DIRS=$PWD/backup-keep" "$@" "$IMAGE" /bin/docker-backup.sh run-once > keep.log 2>&1 || true ; cat keep.log ; }
+          # invalid values: the backup runs, nothing is removed
+          run -e "BACKUP_KEEP=--host other-host --keep-last 1"
+          [ "$(grep -cF "[ERROR] Invalid BACKUP_KEEP" keep.log)" == 2 ]
+          grep -F "[INFO] Backup finished: 1 succeeded, 0 failed" keep.log
+          run -e "BACKUP_KEEP=--keep-dayly 1"
+          grep -F "[ERROR] Unable to remove old snapshots" keep.log
+          [ "$(count "$host") $(count other-host)" == "7 5" ]
+          # default (also if set to an empty value by the compose file): the 5 daily snapshots and the latest of today are kept
+          run -e "BACKUP_KEEP="
+          grep -F "[INFO] Removing old snapshots of host $host (--keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 75)" keep.log
+          [ "$(count "$host") $(count other-host)" == "6 5" ]
+          # own policy: only the snapshots of this host are removed
+          run -e "BACKUP_KEEP=--keep-last 2"
+          [ "$(count "$host") $(count other-host)" == "2 5" ]
+
+      - name: Test scheduled backup with BACKUP_TIME
+        run: |
+          # start time one minute from now in the container's time zone
+          # (avoid the last seconds of a minute, the start time could pass before the script schedules it)
+          [ "$(date +%-S)" -gt 50 ] && sleep 10
+          start=$(TZ=Europe/Berlin date -d "+1 min" +%H:%M)
+          echo "BACKUP_TIME=$start"
+          docker run -d --name docker-backup-scheduled \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -e "TZ=Europe/Berlin" -e "BACKUP_TIME=$start" \
+            --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE"
+          ok=false
+          for i in $(seq 150); do
+            # finished when the script schedules the next run (second "sleep ..." line)
+            [ "$(docker logs docker-backup-scheduled 2>&1 | grep -c '^sleep ')" -ge 2 ] && ok=true && break
+            sleep 1
+          done
+          docker logs docker-backup-scheduled
+          docker rm -fv docker-backup-scheduled
+          $ok
+
+      - name: Test invalid BACKUP_TIME falls back to a random time
+        run: |
+          docker run -d --name docker-backup-invalid -e NO_CHECK=true -e "BACKUP_TIME=25:99" \
+            -e "RESTIC_REPOSITORY=/restic_repo" -e "RESTIC_PASSWORD=x" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro "$IMAGE"
+          sleep 3
+          docker logs docker-backup-invalid 2>&1 | tee invalid.log
+          docker rm -fv docker-backup-invalid
+          grep -F "[WARNING] Invalid BACKUP_TIME '25:99'" invalid.log
+          grep -E "\[INFO\] Backup will start at 0[0-6]:[0-5][0-9] every day" invalid.log
+
+      - name: Test missing Docker socket
+        run: |
+          set +e
+          docker run --rm -e "RESTIC_REPOSITORY=/restic_repo" -e "RESTIC_PASSWORD=x" \
+            "$IMAGE" /bin/docker-backup.sh run-once > nosocket.log 2>&1
+          rc=$?
+          set -e
+          cat nosocket.log
+          [ $rc -ne 0 ]
+          grep -F "[ERROR] Docker socket /var/run/docker.sock not found" nosocket.log
+
+      - name: Test InfluxDB notification
+        run: |
+          docker run -d --network "$NET" -p 8086:8086 --name influxdb influxdb:1.8
+          for i in $(seq 60); do curl -sf http://localhost:8086/ping && break; sleep 1; done
+          curl -sf -XPOST http://localhost:8086/query --data-urlencode "q=CREATE DATABASE supervision"
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            --name docker-backup-influxdb --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            -e "INFLUXDB_URL=http://influxdb:8086/write?db=supervision" \
+            "$IMAGE" /bin/docker-backup.sh run-once
+          curl -sf -G http://localhost:8086/query --data-urlencode "db=supervision" \
+            --data-urlencode "q=SELECT * FROM backups" | tee influx.json
+          jq -e '.results[0].series[0].name == "backups"' influx.json
+          jq -e '.results[0].series[0] | .columns as $c | .values[-1] as $v
+            | $v[$c | index("success")] == 1 and $v[$c | index("failure")] == 0
+              and ($v[$c | index("duration")] >= 0) and ($v[$c | index("added_bytes")] >= 0)' influx.json
+          docker rm -fv influxdb
+
+      - name: Test Graphite metrics
+        run: |
+          docker run -d --network "$NET" -p 8081:80 --name graphite graphiteapp/graphite-statsd
+          # wait until carbon accepts connections
+          for i in $(seq 90); do
+            docker run --rm --network "$NET" "$IMAGE" timeout 2 bash -c 'echo > /dev/tcp/graphite/2003' 2>/dev/null && break
+            sleep 2
+          done
+          # new random data, so that the snapshot adds a known minimum amount of data
+          mkdir -p graphite-data && head -c 200000 /dev/urandom > graphite-data/random
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            --label "napnap75.backup.dirs=$PWD/graphite-data" -e "CARBON_SERVER=graphite" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once | tee graphite-run.log
+          grep -E "\[INFO\] Backup finished: 1 succeeded, 0 failed, [0-9]+ bytes added in [0-9]+s" graphite-run.log
+          if grep -F "[WARNING]" graphite-run.log; then exit 1; fi
+          # wrong password: error_code is sent (server and port from an env file)
+          printf 'CARBON_SERVER=graphite\nCARBON_PORT=2003\n' > graphite.env
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" -e "RESTIC_PASSWORD=wrong" \
+            --env-file graphite.env \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once || true
+          # last value of a metric (backup.<any host>.<name>), polled until graphite has it
+          last() {
+            curl -sf "http://localhost:8081/render?target=backup.*.$1&from=-30min&format=json" \
+              | jq -r '[(.[0].datapoints // [])[] | select(.[0] != null) | .[0]] | last // empty'
+          }
+          for i in $(seq 30); do [ -n "$(last error_code)" ] && break; sleep 2; done
+          for m in success failure duration added_bytes error_code; do echo "$m=$(last $m)"; done
+          awk -v s="$(last success)" 'BEGIN { exit !(s == 1) }'
+          awk -v f="$(last failure)" 'BEGIN { exit !(f != "" && f == 0) }'
+          awk -v d="$(last duration)" 'BEGIN { exit !(d >= 0) }'
+          awk -v b="$(last added_bytes)" 'BEGIN { exit !(b >= 200000) }'
+          awk -v e="$(last error_code)" 'BEGIN { exit !(e > 0) }'
+          docker rm -fv graphite
+
+      - name: Test database backups (MariaDB / MySQL versions)
+        run: |
+          pw='Sec ret!pw$1"x'
+          printf '%s' "$pw" > dbpass
+          # sql client inside the database container (mariadb or mysql), password from MYSQL_PWD
+          sql() { docker exec -i -e "MYSQL_PWD=$pw" db-test sh -c 'c=$(command -v mariadb || command -v mysql); exec $c -uroot "$@"' sh "$@"; }
+          for case in "mariadb:10.11 MYSQL_ROOT_PASSWORD" "mariadb:lts MARIADB_ROOT_PASSWORD" \
+                      "mariadb:latest MARIADB_ROOT_PASSWORD_FILE" "mysql:8.4 MYSQL_ROOT_PASSWORD" \
+                      "mysql:latest MYSQL_ROOT_PASSWORD_FILE" ; do
+            set -- $case ; image=$1 ; var=$2
+            echo "::group::$image with $var"
+            if [[ "$var" == *_FILE ]] ; then
+              envargs=(-e "$var=/run/dbpass" -v "$PWD/dbpass:/run/dbpass:ro")
+            else
+              envargs=(-e "$var=$pw")
+            fi
+            docker run -d --name db-test "${envargs[@]}" --label "napnap75.backup.databases=citest" "$image"
+            # wait until the temporary init server is gone and the final server accepts the root password
+            for i in $(seq 120); do
+              docker logs db-test 2>&1 | grep -q "init process done" && sql -e "SELECT 1" >/dev/null 2>&1 && break
+              sleep 1
+            done
+            sql -e "CREATE DATABASE citest; CREATE TABLE citest.t (v TEXT); INSERT INTO citest.t VALUES ('first line\nsecond line äöü');"
+            docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+              "$IMAGE" /bin/docker-backup.sh run-once | tee database.log
+            if grep -F "[ERROR]" database.log; then exit 1; fi
+            # get the dump back from the repository: valid gzip, no TTY line endings, restorable
+            docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              "$IMAGE" restic dump --path "/db-test—citest.sql.gz" latest "/db-test—citest.sql.gz" > dump.sql.gz
+            gunzip -c dump.sql.gz > dump.sql
+            head -3 dump.sql
+            [ "$(grep -c $'\r' dump.sql)" -eq 0 ]
+            grep -q "CREATE DATABASE" dump.sql
+            # MySQL: dumped without GTIDs, so that it can be restored into a server with GTID history
+            if grep -q "GTID_PURGED" dump.sql; then echo "dump contains GTIDs"; exit 1; fi
+            # restore-db into the running container
+            sql -e "DROP DATABASE citest"
+            docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              "$IMAGE" /bin/docker-backup.sh restore-db db-test citest
+            [ "$(sql -N -e "SELECT v FROM citest.t")" == 'first line\nsecond line äöü' ]
+            # restore-db --target: the SQL file only
+            sqldir="$PWD/sql-${image//[:.]/-}"
+            docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              -v /var/run/docker.sock:/var/run/docker.sock -v /:/root_fs \
+              "$IMAGE" /bin/docker-backup.sh restore-db db-test citest --target "$sqldir"
+            grep -q "CREATE DATABASE" "$sqldir/db-test—citest.sql"
+            docker rm -fv db-test
+            echo "::endgroup::"
+          done
+
+      - name: Test database backups (PostgreSQL versions)
+        run: |
+          pw='Sec ret!pw$1"x'
+          printf '%s' "$pw" > pgpass
+          RUN=(docker run --rm -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo"
+               -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" -v /var/run/docker.sock:/var/run/docker.sock)
+          for case in "postgres:16 postgres POSTGRES_PASSWORD" "postgres:17-alpine ciuser POSTGRES_PASSWORD_FILE" \
+                      "postgres:latest ciuser POSTGRES_PASSWORD" ; do
+            set -- $case ; image=$1 ; user=$2 ; var=$3
+            echo "::group::$image as $user with $var"
+            if [[ "$var" == *_FILE ]] ; then
+              envargs=(-e "$var=/run/pgpass" -v "$PWD/pgpass:/run/pgpass:ro")
+            else
+              envargs=(-e "$var=$pw")
+            fi
+            docker run -d --name db-test "${envargs[@]}" -e "POSTGRES_USER=$user" -e POSTGRES_DB=citest \
+              --label "napnap75.backup.databases=citest" "$image"
+            sql() { docker exec -i db-test psql -X -q -v ON_ERROR_STOP=1 -U "$user" "$@"; }
+            # wait until the temporary init server is gone and the final server is ready
+            for i in $(seq 120); do
+              docker logs db-test 2>&1 | grep -q "init process complete" && docker exec db-test pg_isready -U "$user" >/dev/null 2>&1 && break
+              sleep 1
+            done
+            sql -d citest -c "CREATE TABLE t (id serial PRIMARY KEY, v text); INSERT INTO t (v) VALUES (E'first line\nsecond line äöü \\\\ ''x''');"
+            expected=$(sql -d citest -tA -c "SELECT v FROM t")
+            "${RUN[@]}" -v /:/root_fs:ro "$IMAGE" /bin/docker-backup.sh run-once | tee database.log
+            if grep -F "[ERROR]" database.log; then exit 1; fi
+            "${RUN[@]}" "$IMAGE" restic dump --path "/db-test—citest.sql.gz" latest "/db-test—citest.sql.gz" | gunzip > dump.sql
+            grep -q "PostgreSQL database dump" dump.sql
+            grep -q "DROP TABLE IF EXISTS public.t;" dump.sql
+            # restore-db into a missing database: it is created
+            sql -d postgres -c "DROP DATABASE citest"
+            "${RUN[@]}" "$IMAGE" /bin/docker-backup.sh restore-db db-test citest | tee restore.log
+            grep -F "Creating database citest" restore.log
+            [ "$(sql -d citest -tA -c "SELECT v FROM t")" == "$expected" ]
+            # restore-db into the existing database: changed and added rows are replaced, the sequence is restored
+            sql -d citest -c "UPDATE t SET v = 'changed'; INSERT INTO t (v) VALUES ('added'); CREATE TABLE other (x int);"
+            "${RUN[@]}" "$IMAGE" /bin/docker-backup.sh restore-db db-test citest
+            [ "$(sql -d citest -tA -c "SELECT count(*) || ' ' || max(v) FROM t")" == "1 $expected" ]
+            [ "$(sql -d citest -tA -c "SELECT nextval('t_id_seq')")" == "2" ]
+            # restore-db --target: the SQL file only
+            "${RUN[@]}" -v /:/root_fs "$IMAGE" /bin/docker-backup.sh restore-db db-test citest --target "$PWD/pgsql"
+            grep -q "DROP TABLE IF EXISTS public.t;" "$PWD/pgsql/db-test—citest.sql"
+            docker rm -fv db-test
+            echo "::endgroup::"
+          done
+
+      - name: Test restore of multiple directories
+        run: |
+          mkdir -p multi/a multi/b/sub
+          echo "file a" > multi/a/file
+          head -c 100000 /dev/urandom > multi/b/sub/random.bin
+          docker run -d --name app-multi --label "napnap75.backup.dirs=$PWD/multi/a $PWD/multi/b" alpine sleep infinity
+          docker run --rm \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once | tee multi.log
+          docker rm -fv app-multi
+          if grep -F "[ERROR]" multi.log; then exit 1; fi
+          # restore both directories and compare them with the originals
+          mkdir -p restore
+          for d in a b ; do
+            docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              -v "$PWD/restore:/restore" \
+              "$IMAGE" restic restore latest --path "/root_fs$PWD/multi/$d" --target /restore
+          done
+          diff -r multi/a "restore/root_fs$PWD/multi/a"
+          diff -r multi/b "restore/root_fs$PWD/multi/b"
+
+      - name: Test Slack notifications and wrong password
+        run: |
+          # minimal webhook receiver printing the posted Slack messages
+          docker run -d --name slack-mock --network "$NET" python:3-alpine python -u -c '
+          import http.server, urllib.parse
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                  print("MESSAGE", urllib.parse.unquote_plus(body), flush=True)
+                  self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+          http.server.HTTPServer(("", 8080), H).serve_forever()'
+          sleep 3
+          # successful backup
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -e "SLACK_URL=http://slack-mock:8080/hook" --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once
+          # wrong password: the script must fail and report it
+          set +e
+          docker run --rm --network "$NET" \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" -e "RESTIC_PASSWORD=wrong" \
+            -e "SLACK_URL=http://slack-mock:8080/hook" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once > wrongpw.log 2>&1
+          rc=$?
+          set -e
+          cat wrongpw.log
+          [ $rc -ne 0 ]
+          grep -F "[ERROR] Unable to check the connection and the repository" wrongpw.log
+          docker logs slack-mock 2>&1 | tee slack.log
+          docker rm -fv slack-mock
+          grep -E "MESSAGE .*Backup finished on host .* : 1 succeeded, 0 failed" slack.log
+          grep -E "MESSAGE .*Unable to connect to repository /restic_repo" slack.log
+
+      - name: Test S3 repository with credentials in files
+        run: |
+          docker run -d --name s3-test-server --network "$NET" \
+            -e ROOT_ACCESS_KEY=ciuser -e ROOT_SECRET_KEY=cipassword123 versity/versitygw:latest posix /tmp
+          printf 'ciuser' > s3_key ; printf 'cipassword123' > s3_secret
+          sleep 3
+          # the bucket must exist (restic retries for a long time if it does not)
+          docker run --rm --network "$NET" "$IMAGE" curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" \
+            --user ciuser:cipassword123 -X PUT http://s3-test-server:7070/cibucket
+          docker run --rm --network "$NET" \
+            -e "RESTIC_REPOSITORY=s3:http://s3-test-server:7070/cibucket" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -v "$PWD/s3_key:/run/s3_key:ro" -e "AWS_ACCESS_KEY_ID_FILE=/run/s3_key" \
+            -v "$PWD/s3_secret:/run/s3_secret:ro" -e "AWS_SECRET_ACCESS_KEY_FILE=/run/s3_secret" \
+            --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once | tee s3.log
+          if grep -F "[ERROR]" s3.log; then exit 1; fi
+          grep -E "^snapshot [0-9a-f]+ saved" s3.log
+          docker rm -fv s3-test-server
+
+      - name: Test SFTP repository
+        run: |
+          ssh-keygen -q -t ed25519 -N "" -f id_sftp
+          docker run -d --network "$NET" --name sftp-test-server \
+            -v "$PWD/id_sftp.pub:/home/foo/.ssh/keys/id_sftp.pub:ro" \
+            atmoz/sftp foo::1001::upload
+          sleep 5
+          docker run --rm --network "$NET" \
+            -e "RESTIC_REPOSITORY=sftp:foo@sftp-test-server:/upload/restic" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -v "$PWD/id_sftp:/root/private-key:ro" -e "SFTP_KEY_FILE=/root/private-key" \
+            -e "SFTP_PORT=22" \
+            --name docker-backup-sftp --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE" /bin/docker-backup.sh run-once
+          docker exec sftp-test-server ls /home/foo/upload/restic/snapshots | grep .
+
+      - name: Clean up
+        if: always()
+        run: |
+          docker rm -fv lock-holder app-multi app-nostop app-restore app-exclude slack-mock s3-test-server app.with.dots app-plain-vol app-compose-vol docker-backup-scheduled docker-backup-invalid influxdb graphite db-test sftp-test-server || true
+          docker network rm "$NET" || true
+          docker volume rm ci-plain-vol ciproj_data rproj_vol ci-ex-vol || true
