@@ -386,6 +386,44 @@ jobs:
           run -e "BACKUP_KEEP=--keep-last 2"
           [ "$(count "$host") $(count other-host)" == "2 5" ]
 
+      - name: Test only one backup at a time
+        run: |
+          # daily backup one minute from now
+          [ "$(date +%-S)" -gt 50 ] && sleep 10
+          docker run -d --name docker-backup-parallel \
+            -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+            -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+            -e "TZ=Europe/Berlin" -e "BACKUP_TIME=$(TZ=Europe/Berlin date -d "+1 min" +%H:%M)" \
+            --label "napnap75.backup.dirs=$PWD/backup" \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro -v /:/root_fs:ro \
+            "$IMAGE"
+          for i in $(seq 30); do docker logs docker-backup-parallel 2>&1 | grep -q '^sleep ' && break; sleep 1; done
+          # a manual backup waits for the locked repository, its "docker exec" is interrupted: it continues in the container
+          docker exec -d docker-backup-parallel sh -c 'sleep 75 | restic backup --stdin --stdin-filename lock-test'
+          sleep 3
+          docker exec docker-backup-parallel /bin/docker-backup.sh run-once > parallel1.log 2>&1 &
+          sleep 5
+          kill -KILL $! ; wait $! || true
+          grep -F "[INFO] First checking the repository" parallel1.log
+          # a second manual backup is refused
+          if docker exec docker-backup-parallel /bin/docker-backup.sh run-once > parallel2.log 2>&1; then exit 1; fi
+          cat parallel2.log
+          grep -F "[ERROR] Another backup is still running" parallel2.log
+          if grep -F "[INFO] First checking" parallel2.log; then exit 1; fi
+          # the daily backup waits for the manual one and runs afterwards
+          for i in $(seq 300); do
+            [ "$(docker logs docker-backup-parallel 2>&1 | grep -c '^sleep ')" -ge 2 ] && break
+            sleep 1
+          done
+          docker logs docker-backup-parallel > parallel3.log 2>&1
+          cat parallel3.log
+          grep -F "[INFO] Another backup is still running in this container, waiting" parallel3.log
+          grep -F "[INFO] Backup finished: 1 succeeded, 0 failed" parallel3.log
+          # both have finished, so a manual backup is possible again
+          docker exec docker-backup-parallel /bin/docker-backup.sh run-once | grep -F "[INFO] Backup finished: 1 succeeded, 0 failed"
+          [ -z "$(docker exec docker-backup-parallel sh -c 'ls /tmp | grep database_backup')" ]
+          docker rm -fv docker-backup-parallel
+
       - name: Test scheduled backup with BACKUP_TIME
         run: |
           # start time one minute from now in the container's time zone

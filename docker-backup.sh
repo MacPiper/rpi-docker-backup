@@ -41,10 +41,10 @@ function notify_graphite {
 # Boolean values of settings and labels (case insensitive)
 function is_true { [[ "${1,,}" =~ ^(true|yes|1|on)$ ]] ; }
 
-# Remember the id of the snapshot created by the last restic backup (from restic_check.log)
+# Remember the id of the snapshot created by the last restic backup (from RESTIC_LOG)
 SNAPSHOT_IDS=/tmp/snapshot_ids
 function record_snapshot {
-	grep -oE 'snapshot [0-9a-f]+ saved' restic_check.log | cut -d' ' -f2 >> $SNAPSHOT_IDS
+	grep -oE 'snapshot [0-9a-f]+ saved' "$RESTIC_LOG" | cut -d' ' -f2 >> $SNAPSHOT_IDS
 }
 
 # Policy for the removal of old snapshots: the --keep-... options of "restic forget" in BACKUP_KEEP, or the default
@@ -86,32 +86,50 @@ sleep_until() {
 	sleep $slp
 }
 
+# Only one backup at a time can run in the container, because the temporary files are shared. This matters if a backup is
+# started manually: it continues in the container when "docker exec" is interrupted with Ctrl+C.
+# lock_backup [wait], released with unlock_backup or at the end of the script
+BACKUP_LOCK=/tmp/backup.lock
+function lock_backup {
+	exec 9> $BACKUP_LOCK
+	flock -n 9 && return 0
+	if [ "$1" != "wait" ] ; then
+		echo "[ERROR] Another backup is still running in this container, try again when it is finished"
+		return 1
+	fi
+	echo "[INFO] Another backup is still running in this container, waiting until it is finished"
+	flock 9
+}
+function unlock_backup {
+	flock -u 9
+}
+
 # Check the connection to the host and ensure the repository is created
 function check_repository {
 	# First check the repository
 	echo "[INFO] First checking the repository"
-	restic check &> restic_check.log
+	restic check &> "$RESTIC_LOG"
 	return_value=$?
 
 	# If it is locked, wait and check again
 	sleep_time=10
-	while grep -q "repository is already locked" restic_check.log ; do
+	while grep -q "repository is already locked" "$RESTIC_LOG" ; do
 		echo "[INFO] Repository locked, waiting ... and trying to unlock before trying to check again"
 		sleep $(($sleep_time + $RANDOM % 60))
 		sleep_time=$(($sleep_time * 2))
 		restic unlock
-		restic check &> restic_check.log
+		restic check &> "$RESTIC_LOG"
 		return_value=$?
 	done
 
 	# If it does not exist, create it (and ignore any other kind of error)
-	if grep -q -E 'Is there a repository at the following location|file does not exist' restic_check.log ; then
+	if grep -q -E 'Is there a repository at the following location|file does not exist' "$RESTIC_LOG" ; then
 		echo "[INFO] Repository not found, creating it"
-		restic init &> restic_check.log
+		restic init &> "$RESTIC_LOG"
 		return_value=$?
 	fi
 
-	cat restic_check.log
+	cat "$RESTIC_LOG"
 	return $return_value
 }
 
@@ -122,15 +140,15 @@ function backup_with_retry {
 	local description=$1 input=${2:-/dev/null} rc
 	shift 2
 	while true ; do
-		restic "$@" < "$input" &> restic_check.log
+		restic "$@" < "$input" &> "$RESTIC_LOG"
 		rc=$?
-		if [ $rc -ne 0 ] && grep -q "repository is already locked" restic_check.log ; then
+		if [ $rc -ne 0 ] && grep -q "repository is already locked" "$RESTIC_LOG" ; then
 			echo "[INFO] Repository locked, waiting ... and trying to unlock before trying to backup again"
 			sleep $(($RANDOM % 600))
 			restic unlock
 			continue
 		fi
-		cat restic_check.log
+		cat "$RESTIC_LOG"
 		case $rc in
 			0)
 				record_snapshot
@@ -866,6 +884,15 @@ case "$1" in
 		;;
 esac
 
+# Do not start a second backup manually while another one is running (or waiting for the repository)
+if [ "$1" == "run-once" ] ; then
+	lock_backup || exit 1
+fi
+
+# Output of the last restic command, not shared with other processes in this container
+RESTIC_LOG=$(mktemp /tmp/restic.XXXXXX)
+trap 'rm -f "$RESTIC_LOG"' EXIT
+
 # Report an invalid BACKUP_KEEP already at the start (the backups run nevertheless)
 parse_keep
 
@@ -895,7 +922,9 @@ if [ $check_ok == 0 ] ; then
 		echo "[INFO] Backup will start at $start_time every day"
 		while true ; do
 			sleep_until $start_time
+			lock_backup wait
 			run_backup $HOSTNAME
+			unlock_backup
 		done
 	fi
 else
