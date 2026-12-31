@@ -420,6 +420,8 @@ Do not use a wildcard for the second rule. If only one of several series disappe
 
 `make update` pulls the current Alpine base image. Without `--pull`, a build can use an outdated cached image with an older version of restic.
 
+Only one backup runs at a time: `run-once` is refused while another backup is running, and the daily backup waits for it. Interrupting `docker exec` with Ctrl+C does not stop the backup, it continues in the container.
+
 If the repository is locked by another host, the backup waits and tries again. The restore commands do not wait: run them again later.
 
 ## Security
