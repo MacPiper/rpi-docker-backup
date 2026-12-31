@@ -4,8 +4,7 @@ services:
     build: .
     image: rpi-docker-backup:local
     restart: unless-stopped
-    # somehow ssh/sftp to diskstation does no more work with bridge network
-    network_mode: "host"
+    network_mode: bridge
     volumes:
       - /:/root_fs:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
