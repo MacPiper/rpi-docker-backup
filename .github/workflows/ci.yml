@@ -539,6 +539,18 @@ jobs:
               -v /var/run/docker.sock:/var/run/docker.sock \
               "$IMAGE" /bin/docker-backup.sh restore-db db-test citest
             [ "$(sql -N -e "SELECT v FROM citest.t")" == 'first line\nsecond line äöü' ]
+            # restore-db into the existing database: tables and views added later are removed, routines are kept
+            sql citest -e "UPDATE t SET v = 'changed'; CREATE TABLE \`new \`\`1\` (id INT PRIMARY KEY);
+              CREATE TABLE a_child (id INT, FOREIGN KEY (id) REFERENCES \`new \`\`1\` (id)); CREATE VIEW new_view AS SELECT * FROM t;
+              CREATE PROCEDURE p() SELECT 1;"
+            docker run --rm \
+              -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+              -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              "$IMAGE" /bin/docker-backup.sh restore-db db-test citest
+            [ "$(sql -N -e "SHOW TABLES FROM citest")" == "t" ]
+            [ "$(sql -N -e "SELECT v FROM citest.t")" == 'first line\nsecond line äöü' ]
+            [ "$(sql -N -e "CALL citest.p()")" == "1" ]
             # restore-db --target: the SQL file only
             sqldir="$PWD/sql-${image//[:.]/-}"
             docker run --rm \
@@ -576,6 +588,12 @@ jobs:
             done
             sql -d citest -c "CREATE TABLE t (id serial PRIMARY KEY, v text); INSERT INTO t (v) VALUES (E'first line\nsecond line äöü \\\\ ''x''');"
             expected=$(sql -d citest -tA -c "SELECT v FROM t")
+            # other kinds of objects, and settings of the database, which are not part of the dump
+            sql -d citest -c "CREATE EXTENSION hstore; CREATE TYPE mood AS ENUM ('a', 'b'); CREATE SCHEMA app;
+              CREATE TABLE app.moods (m mood, h hstore); CREATE VIEW v AS SELECT * FROM t; SELECT lo_from_bytea(4711, 'large');
+              CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';" -c "ALTER DATABASE citest SET work_mem = '5MB'"
+            schema() { docker exec db-test pg_dump -U "$user" --schema-only citest | grep -v -E '^\\(un)?restrict '; }
+            schema > schema.expected
             "${RUN[@]}" -v /:/root_fs:ro "$IMAGE" /bin/docker-backup.sh run-once | tee database.log
             if grep -F "[ERROR]" database.log; then exit 1; fi
             "${RUN[@]}" "$IMAGE" restic dump --path "/db-test—citest.sql.gz" latest "/db-test—citest.sql.gz" | gunzip > dump.sql
@@ -587,8 +605,36 @@ jobs:
             grep -F "Creating database citest" restore.log
             [ "$(sql -d citest -tA -c "SELECT v FROM t")" == "$expected" ]
             # restore-db into the existing database: changed and added rows are replaced, the sequence is restored
-            sql -d citest -c "UPDATE t SET v = 'changed'; INSERT INTO t (v) VALUES ('added'); CREATE TABLE other (x int);"
+            # objects added later (e.g. by an update of the application) are removed, even if they reference the old ones
+            sql -d citest -c "ALTER DATABASE citest SET work_mem = '5MB'"
+            sql -d citest -c "UPDATE t SET v = 'changed'; INSERT INTO t (v) VALUES ('added');
+              CREATE TABLE \"Other 1\" (x int REFERENCES t (id), m mood) PARTITION BY LIST (x); CREATE TABLE part PARTITION OF \"Other 1\" DEFAULT;
+              CREATE VIEW new_view AS SELECT * FROM v; CREATE MATERIALIZED VIEW new_mat AS SELECT * FROM t; CREATE SEQUENCE new_seq;
+              CREATE DOMAIN new_domain AS int CHECK (VALUE > 0); CREATE TYPE new_type AS (a new_domain, b mood);
+              CREATE TYPE new_range AS RANGE (subtype = int); CREATE EXTENSION citext;
+              CREATE FUNCTION new_f(a new_type, VARIADIC b int[]) RETURNS int LANGUAGE sql AS 'SELECT 1';
+              CREATE FUNCTION new_trigger() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+              CREATE TRIGGER new_trigger BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION new_trigger();
+              CREATE PROCEDURE new_p() LANGUAGE sql AS 'SELECT 1'; CREATE FUNCTION new_eq(int, text) RETURNS bool LANGUAGE sql AS 'SELECT true';
+              CREATE OPERATOR === (LEFTARG = int, RIGHTARG = text, FUNCTION = new_eq); CREATE FUNCTION new_inc(int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+              CREATE AGGREGATE new_count(*) (SFUNC = new_inc, STYPE = int); CREATE STATISTICS new_stat ON id, v FROM t;
+              CREATE COLLATION new_coll FROM \"C\"; CREATE TEXT SEARCH CONFIGURATION new_ts (COPY = simple);
+              CREATE SCHEMA \"New schema\"; CREATE TABLE \"New schema\".t (m mood); SELECT lo_from_bytea(4712, 'new');"
+            schema > schema.new
+            # an incomplete dump is refused, an invalid one changes nothing and the error of the database is shown
+            for bad in "SELECT 1;" $'SELECT 1/0;\n-- PostgreSQL database dump complete' ; do
+              echo "$bad" | gzip | docker run --rm -i -v "$PWD/restic_repo:/restic_repo" -e "RESTIC_REPOSITORY=/restic_repo" \
+                -v "$PWD/restic_pass:/restic_pass" -e "RESTIC_PASSWORD_FILE=/restic_pass" \
+                "$IMAGE" restic backup --host bad-dump --stdin --stdin-filename "/db-test—citest.sql.gz"
+              if "${RUN[@]}" "$IMAGE" /bin/docker-backup.sh restore-db db-test citest --host bad-dump > bad.log 2>&1; then exit 1; fi
+              cat bad.log
+              grep -E "The database dump is incomplete|division by zero" bad.log
+              schema | diff schema.new -
+            done
             "${RUN[@]}" "$IMAGE" /bin/docker-backup.sh restore-db db-test citest
+            schema | diff schema.expected -
+            [ "$(sql -d citest -tA -c "SELECT string_agg(oid::text, ' ') FROM pg_largeobject_metadata")" == "4711" ]
+            [ "$(sql -d citest -tA -c "SHOW work_mem")" == "5MB" ]
             [ "$(sql -d citest -tA -c "SELECT count(*) || ' ' || max(v) FROM t")" == "1 $expected" ]
             [ "$(sql -d citest -tA -c "SELECT nextval('t_id_seq')")" == "2" ]
             # restore-db --target: the SQL file only

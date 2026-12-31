@@ -205,7 +205,7 @@ function docker_demux {
 		size=$(( (${header[4]} << 24) | (${header[5]} << 16) | (${header[6]} << 8) | ${header[7]} ))
 		[ $size -gt 0 ] || continue
 		if [ ${header[0]} -eq 2 ] ; then
-			dd bs=$size count=1 iflag=fullblock 2>/dev/null >&2
+			dd bs=$size count=1 iflag=fullblock >&2 2>/dev/null
 		else
 			dd bs=$size count=1 iflag=fullblock 2>/dev/null
 		fi
@@ -239,8 +239,50 @@ if $dump --help 2> /dev/null | grep -q -- "--set-gtid-purged" ; then gtid=--set-
 exec $dump -uroot $gtid --databases "$1"
 EOF
 )
-# Run the SQL file $1 for the database $2 and delete the file. PostgreSQL: the database is created if missing,
-# the file is run in a single transaction which stops at the first error (nothing is changed then).
+# Empty a PostgreSQL database before a dump is restored, otherwise objects added after the backup (e.g. by an update
+# of the application) would remain, or prevent the restore if they reference objects of the dump. The database itself
+# and the schema public are kept, because their settings and permissions are not (completely) part of the dump.
+PG_CLEAN_SQL=$(cat <<'EOF'
+SET client_min_messages = warning;
+DO $clean$
+DECLARE
+	o record;
+BEGIN
+	FOR o IN SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' LOOP
+		EXECUTE format('DROP EXTENSION IF EXISTS %I CASCADE', o.extname);
+	END LOOP;
+	FOR o IN SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema', 'public') LOOP
+		EXECUTE format('DROP SCHEMA IF EXISTS %I CASCADE', o.nspname);
+	END LOOP;
+	-- One object at a time, because CASCADE may drop others as well
+	LOOP
+		SELECT i.type, i.identity INTO o
+			FROM pg_depend d
+			JOIN pg_namespace n ON d.refclassid = 'pg_namespace'::regclass AND d.refobjid = n.oid
+			CROSS JOIN LATERAL pg_identify_object(d.classid, d.objid, 0) i
+			WHERE n.nspname = 'public' AND d.deptype = 'n' LIMIT 1;
+		EXIT WHEN NOT FOUND;
+		EXECUTE format('DROP %s %s CASCADE',
+			CASE o.type WHEN 'statistics object' THEN 'statistics' ELSE o.type END,
+			CASE o.type WHEN 'aggregate' THEN replace(o.identity, '()', '(*)') ELSE o.identity END);
+	END LOOP;
+	PERFORM lo_unlink(oid) FROM pg_largeobject_metadata;
+END
+$clean$;
+EOF
+)
+# Print the statements which drop all tables and views of the current MySQL/MariaDB database (for the same reason).
+# Stored routines and events are kept, because they are not part of the dump.
+MYSQL_CLEAN_SQL=$(cat <<'EOF'
+SELECT 'SET FOREIGN_KEY_CHECKS = 0;';
+SELECT CONCAT('DROP ', IF(TABLE_TYPE = 'VIEW', 'VIEW', 'TABLE'), ' IF EXISTS `', REPLACE(TABLE_NAME, '`', '``'), '`;')
+	FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE();
+EOF
+)
+# Replace the content of the database $2 with the SQL file $1 and delete the file ; $3 = PG_CLEAN_SQL,
+# $4 = MYSQL_CLEAN_SQL. PostgreSQL: the database is created if missing, everything is done in a single transaction
+# which stops at the first error (nothing is changed then, unless the dump contains large objects: pg_dump adds a
+# COMMIT after them). MySQL: the dump creates the database if missing.
 RESTORE_SCRIPT="$DB_ENV_SCRIPT"$'\n'$(cat <<'EOF'
 if [ "$engine" = postgresql ] ; then
 	exists=$(echo "SELECT 1 FROM pg_database WHERE datname = :'db'" | psql -w -X -tA -d postgres -v db="$2")
@@ -248,9 +290,12 @@ if [ "$engine" = postgresql ] ; then
 		echo "Creating database $2"
 		createdb -w "$2" || { rm -f "$1" ; exit 1 ; }
 	fi
-	psql -w -X -q -o /dev/null -v ON_ERROR_STOP=1 --single-transaction -d "$2" -f "$1"
+	psql -w -X -q -o /dev/null -v ON_ERROR_STOP=1 --single-transaction -d "$2" -c "$3" -f "$1"
 else
 	if command -v mariadb > /dev/null 2>&1 ; then cli=mariadb ; else cli=mysql ; fi
+	if $cli -uroot -e "SELECT 1" "$2" > /dev/null 2>&1 ; then
+		drops=$($cli -uroot -N -r -e "$4" "$2") && printf '%s\n' "$drops" | $cli -uroot "$2" || { rm -f "$1" ; exit 1 ; }
+	fi
 	$cli -uroot < "$1"
 fi
 rc=$?
@@ -439,7 +484,7 @@ Usage: docker-backup.sh [run-once]   run the backup every day (or once)
        docker-backup.sh restore-volume VOLUME [--target DIRECTORY] [--snapshot ID] [--host HOST]
            restore a volume in place (created if missing) or its files to a directory
        docker-backup.sh restore-db CONTAINER DATABASE [--from CONTAINER] [--target DIRECTORY] [--snapshot ID] [--host HOST]
-           restore a PostgreSQL, MySQL or MariaDB dump into the running container, or write the SQL file to a directory
+           replace a PostgreSQL, MySQL or MariaDB database in the running container with a dump, or write the SQL file to a directory
        docker-backup.sh browse [COMMAND...]
            mount the repository at /mnt/restic and open a shell there (or run COMMAND)
 Directories are paths on the Docker host. Without --snapshot the latest snapshot of the host is used
@@ -707,6 +752,12 @@ function cmd_restore_db {
 		rm -f /tmp/restore.sql
 		return 1
 	fi
+	# The database is emptied before, so never use the dump of an interrupted backup
+	if ! tail -n 20 /tmp/restore.sql | grep -q -E '^-- (PostgreSQL database dump complete|Dump completed)' ; then
+		echo "[ERROR] The database dump is incomplete, nothing was changed (use --target to get the SQL file)"
+		rm -f /tmp/restore.sql
+		return 1
+	fi
 	# Copy the SQL file into the container (the Docker API can not pass stdin to an exec without a hijacked connection)
 	code=$(tar -C /tmp -cf - restore.sql | docker_api PUT "/containers/$container_id/archive?path=/tmp" \
 		-T - -H "Content-Type: application/x-tar" -o /dev/null -w "%{http_code}")
@@ -715,7 +766,7 @@ function cmd_restore_db {
 		echo "[ERROR] Unable to copy the database dump into container $container (HTTP status $code)"
 		return 1
 	fi
-	exec_id=$(create_exec "$container_id" "$RESTORE_SCRIPT" /tmp/restore.sql "$database")
+	exec_id=$(create_exec "$container_id" "$RESTORE_SCRIPT" /tmp/restore.sql "$database" "$PG_CLEAN_SQL" "$MYSQL_CLEAN_SQL")
 	exec_output "$exec_id"
 	exit_code=$(docker_api GET "/exec/$exec_id/json" | jq -r '.ExitCode // empty')
 	if [[ "$exit_code" != "0" ]] ; then
