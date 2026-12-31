@@ -111,7 +111,7 @@ Labels are set on the application containers. Several values are separated by sp
 | Tool | `pg_dump --clean --if-exists` | `mariadb-dump`, or `mysqldump` if not available |
 | User | `POSTGRES_USER` (default `postgres`) | `root` |
 | Password | `POSTGRES_PASSWORD` or `POSTGRES_PASSWORD_FILE`, if the local socket requires one | `MARIADB_ROOT_PASSWORD`, `MYSQL_ROOT_PASSWORD` or their `_FILE` variants |
-| Not included | Roles: they have to be created by the container (`POSTGRES_USER`, init scripts) | GTIDs, users |
+| Not included | Roles: they have to be created by the container (`POSTGRES_USER`, init scripts) | GTIDs, users, stored routines, events |
 | Tested versions | 16, 17, latest | MariaDB 10.11, LTS, latest; MySQL 8.4, latest |
 
 ### Settings
@@ -295,7 +295,7 @@ Run the commands in the directory of this project. They start a one-off containe
 | `./restore.sh restore-dir DIRECTORY` | Copy in `DIRECTORY-restore`, the original stays unchanged |
 | `./restore.sh restore-dir DIRECTORY --in-place` | Directory is set back to the state of the snapshot |
 | `./restore.sh restore-volume VOLUME` | Volume is set back to the state of the snapshot, or created |
-| `./restore.sh restore-db CONTAINER DATABASE` | Dump is loaded into the running database container |
+| `./restore.sh restore-db CONTAINER DATABASE` | Content of the database in the running container is replaced with the dump |
 | `./restore.sh browse` | Shell with all snapshots mounted at `/mnt/restic` and the host at `/root_fs` |
 
 | Option | Meaning |
@@ -310,7 +310,7 @@ What to know before restoring:
 - **In place means exact:** files which are not in the snapshot are deleted, except those excluded from the backup. Running containers using the directory (or a parent directory) or volume are stopped and started again, except containers which mount the whole root file system `/`. If one of them cannot be stopped, nothing is restored.
 - **Copies** of directories with excluded files are incomplete, use `--in-place` to go back. For complete copies with a compose file, the commands to replace the original are shown.
 - **Do not start a copy** next to the original if its compose file contains absolute paths, or fixed project, container or volume names. It would use the data of the original.
-- **Databases:** existing tables are replaced, tables which are not in the dump are kept. PostgreSQL restores in a single transaction: in case of an error nothing is changed. A missing database is created.
+- **Databases:** the content of the database is replaced. Tables which are not in the dump are deleted, for example those added by a newer version of the application. The settings of the database are kept, as are stored routines and events of MariaDB and MySQL. PostgreSQL restores in a single transaction: in case of an error nothing is changed (except for databases with large objects, whose dumps contain a commit of their own). A missing database is created. Incomplete dumps are refused.
 
 List older snapshots with restic, by path or by tag:
 ```sh
